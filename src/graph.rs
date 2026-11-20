@@ -10,7 +10,9 @@
 //! `"current"` pin so it can be read, and this module reports it, but staleness and drift are
 //! normal work items for `status`, not structural faults for `validate`. A bad node file becomes a
 //! [`Broken`] entry and the walk carries on, so one unparseable record never hides another
-//! finding.
+//! finding. The optional conflict list is an *input*: a caller that can see a VCS passes the
+//! paths it reports as conflicted, and those records are refused as [`Conflicted`] without being
+//! read at all. `Graph::load` stays the pure, no-VCS entry point.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -41,6 +43,8 @@ pub struct Graph {
     pub cycles: Vec<Cycle>,
     /// Unreadable records and stray names in `nodes/`.
     pub broken: Vec<Broken>,
+    /// Node files the VCS reports as conflicted; their bytes are never read or parsed.
+    pub conflicted: Vec<Conflicted>,
     /// Claimed files that are absent or cannot be read as regular files.
     pub missing_claims: Vec<MissingClaim>,
     /// Rationale pointers whose files are absent or cannot be read.
@@ -181,6 +185,25 @@ impl Broken {
     }
 }
 
+/// A node file the VCS says is still conflicted. It is refused as a conflict, not counted as
+/// broken: its marker-filled bytes are not a record, and deccy never resolves a conflict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflicted {
+    pub id: String,
+    /// The repo-relative path the VCS reported.
+    pub path: String,
+}
+
+impl Conflicted {
+    pub fn message(&self) -> String {
+        format!("node {} is conflicted; resolve it first", self.path)
+    }
+
+    pub fn line(&self) -> String {
+        format!("conflicted {} {}", self.id, self.message())
+    }
+}
+
 /// One recorded claim whose path is not a readable file under the store root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingClaim {
@@ -250,6 +273,14 @@ impl Graph {
     /// broken too. Neither stops the walk: all other nodes and all other findings are still
     /// reported. Only an unreadable `nodes/` directory itself is a refusal.
     pub fn load(root: &Path) -> Result<Graph, Refusal> {
+        Self::load_with_conflicts(root, &[])
+    }
+
+    /// Load the store with a list of repo-relative paths the VCS reports as conflicted. This is
+    /// still a pure function of its arguments: callers supply plain strings, and graph never asks
+    /// a VCS. A node whose file is listed is skipped before any read; pins to it are neither
+    /// dangling nor stale, exactly as for a broken node, but it is not counted as broken.
+    pub fn load_with_conflicts(root: &Path, conflicts: &[String]) -> Result<Graph, Refusal> {
         let directory = root.join(store::DIR).join(store::NODES);
         let entries = fs::read_dir(&directory).map_err(|error| {
             Refusal::new(format!("could not list {}", directory.display()))
@@ -257,9 +288,16 @@ impl Graph {
                 .with_evidence(format!("cause: {error}"))
         })?;
 
+        let conflicted_paths: BTreeSet<String> = conflicts
+            .iter()
+            .map(|path| path.trim_start_matches("./").to_string())
+            .filter(|path| !path.is_empty())
+            .collect();
         let mut candidates: Vec<String> = Vec::new();
         let mut broken: Vec<Broken> = Vec::new();
-        let mut broken_ids: BTreeSet<String> = BTreeSet::new();
+        let mut conflicted: Vec<Conflicted> = Vec::new();
+        // Conflicted and broken files both provide an id, but neither has a usable digest.
+        let mut unparsed_ids: BTreeSet<String> = BTreeSet::new();
         for (index, entry) in entries.enumerate() {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -294,6 +332,15 @@ impl Graph {
         let mut nodes: BTreeMap<String, NodeInfo> = BTreeMap::new();
         let mut missing_rationales: Vec<MissingRationale> = Vec::new();
         for id in &candidates {
+            let path = format!("{}/{}/{}.json", store::DIR, store::NODES, id);
+            if conflicted_paths.contains(&path) {
+                unparsed_ids.insert(id.clone());
+                conflicted.push(Conflicted {
+                    id: id.clone(),
+                    path,
+                });
+                continue;
+            }
             let loaded = load_node(root, id);
             match loaded {
                 Ok((node, missing)) => {
@@ -303,7 +350,7 @@ impl Graph {
                     nodes.insert(id.clone(), node);
                 }
                 Err(reason) => {
-                    broken_ids.insert(id.clone());
+                    unparsed_ids.insert(id.clone());
                     broken.push(Broken {
                         name: id.clone(),
                         reason,
@@ -398,7 +445,7 @@ impl Graph {
                     // compared until the record is fixed. The broken problem is the report;
                     // other pins are still checked. A `current` pin to an absent id is both
                     // unpinned and dangling, and never stale.
-                    if target.is_none() && !broken_ids.contains(&pin.id) {
+                    if target.is_none() && !unparsed_ids.contains(&pin.id) {
                         dangling.push(Dangling {
                             connector: connector.clone(),
                             id: pin.id.clone(),
@@ -433,6 +480,7 @@ impl Graph {
                 .cmp(&right.name)
                 .then_with(|| left.reason.cmp(&right.reason))
         });
+        conflicted.sort_by(|left, right| left.path.cmp(&right.path));
         unpinned.sort_by(|left, right| {
             left.connector
                 .cmp(&right.connector)
@@ -462,6 +510,17 @@ impl Graph {
         });
 
         let mut problems = Vec::new();
+        for entry in &conflicted {
+            problems.push(Problem::new(
+                "conflicted",
+                entry.message(),
+                vec![
+                    format!("node file: {}", entry.path),
+                    "deccy never resolves conflicts; the record must be settled by its owner"
+                        .to_string(),
+                ],
+            ));
+        }
         for entry in &broken {
             problems.push(Problem::new(
                 "broken",
@@ -525,6 +584,7 @@ impl Graph {
             drift,
             cycles,
             broken,
+            conflicted,
             missing_claims,
             missing_rationales,
             orphans,
@@ -1084,5 +1144,56 @@ mod tests {
         assert_eq!(graph.missing_rationales.len(), 1);
         assert!(graph.no_rationale.is_empty());
         assert_eq!(codes(&graph), vec!["missing_rationale"]);
+    }
+
+    #[test]
+    fn a_conflicted_node_is_refused_without_parsing_or_becoming_broken() {
+        let temp = fixture();
+        let root = temp.path();
+        for id in [A, B] {
+            write(root, &decision(id, BTreeMap::new(), Some(b"was here\n")));
+            fs::write(store::node_path(root, id), b"<<<<<<< conflict\n")
+                .expect("marker-filled record");
+        }
+        write(
+            root,
+            &connector(
+                C,
+                vec![Pin::new(A, DIGEST), Pin::new(B, DIGEST)],
+                vec![Pin::new(A, DIGEST)],
+                Some(b"check\n"),
+            ),
+        );
+
+        let plain = Graph::load(root).expect("plain load");
+        assert_eq!(plain.broken.len(), 2, "without a VCS both are broken");
+        assert!(plain.conflicted.is_empty());
+
+        let conflict_path = format!(".deccy/nodes/{A}.json");
+        let graph = Graph::load_with_conflicts(root, &[conflict_path.clone()]).expect("load");
+        assert_eq!(graph.nodes.len(), 1, "the conflicted record was not parsed");
+        assert!(!graph.nodes.contains_key(A));
+        assert_eq!(graph.conflicted.len(), 1);
+        assert_eq!(graph.conflicted[0].id, A);
+        assert_eq!(graph.conflicted[0].path, conflict_path);
+        assert_eq!(
+            graph.conflicted[0].message(),
+            format!("node {conflict_path} is conflicted; resolve it first")
+        );
+        assert_eq!(
+            graph.broken.len(),
+            1,
+            "only the unlisted marker file is broken"
+        );
+        assert_eq!(graph.broken[0].name, B);
+        assert!(
+            graph.dangling.is_empty(),
+            "a conflict still provides the id"
+        );
+        assert!(graph.stale.is_empty(), "there is no digest to compare yet");
+        assert_eq!(codes(&graph), vec!["conflicted", "broken"]);
+        assert!(graph.problems[0]
+            .render()
+            .contains(&graph.conflicted[0].message()));
     }
 }
