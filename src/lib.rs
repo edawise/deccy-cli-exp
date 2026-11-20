@@ -9,11 +9,13 @@
 //! verb whose positional names another verb, so its shared parser reads `--json` as a switch
 //! wherever the caller wrote it. Its text survives in JSON as `lines`, never as a dropped reply.
 //!
-//! Every stdout byte — human lines, raw payloads, help and the JSON envelope alike — leaves
-//! through one function returning `io::Result`, so a vanished consumer is an outcome, never a
-//! panic. Broken pipe suppresses the payload and keeps the outcome's own exit code; a suppressed
-//! refusal is still explained on stderr. Any other write error is itself a refusal at 1. Stderr
-//! is best-effort throughout: a diagnostic is never worth a panic.
+//! Every stdout byte — human lines, raw text or byte payloads, help and the JSON envelope alike —
+//! leaves through one function returning `io::Result`, so a vanished consumer is an outcome, never
+//! a panic. Broken pipe suppresses the payload and keeps the outcome's own exit code; a suppressed
+//! refusal is still explained on stderr. Any other write error is itself a refusal at 1. A raw byte
+//! payload is for human mode only: it has no JSON string form, so a reply carrying one is refused
+//! where it is rendered rather than leaking bytes into the envelope. Stderr is best-effort
+//! throughout: a diagnostic is never worth a panic.
 //!
 //! A reply that cannot be canonically encoded is a refusal where it is produced, naming the fact
 //! that blocked it, never a failure envelope at exit 0. A reply also carries its own verdict:
@@ -100,23 +102,31 @@ pub const VERBS: &[Verb] = &[
 const SUMMARIES: &[(&str, &str)] = &[
     ("init", "create the .deccy store and report the VCS in view"),
     ("new", "generate a node id and write its record"),
-    ("show", "print a record exactly as on disk, or its rationale"),
+    (
+        "show",
+        "print a record exactly as on disk, or its rationale",
+    ),
     ("list", "list id, kind, type, digest and title"),
     ("describe", "rewrite a record's one-line title or type"),
     ("rationale", "write or re-point a node's rationale"),
     ("claim", "snapshot, refresh or release file ownership"),
     ("link", "replace connector ends or re-pin them"),
     ("status", "report the graph's current state"),
-    ("validate", "report every structural problem, then fail if any were found"),
+    (
+        "validate",
+        "report every structural problem, then fail if any were found",
+    ),
     ("explain", "find the node that owns a path"),
 ];
 
-/// What a verb produced: the human output (one fact per line, or one raw payload that must not be
-/// re-terminated), the fields of the JSON envelope, and the verdict the exit code follows.
+/// What a verb produced: the human output (one fact per line, or one raw text or byte payload
+/// that must not be re-terminated), the fields of the JSON envelope, and the verdict the exit code
+/// follows.
 pub struct Reply {
     verb: &'static str,
     lines: Vec<String>,
     raw: Option<String>,
+    raw_bytes: Option<Vec<u8>>,
     facts: Map<String, Value>,
     help: bool,
     ok: bool,
@@ -128,6 +138,7 @@ impl Reply {
             verb,
             lines: Vec::new(),
             raw: None,
+            raw_bytes: None,
             facts: Map::new(),
             help: false,
             ok: true,
@@ -169,6 +180,15 @@ impl Reply {
         self
     }
 
+    /// Exact human output that need not be UTF-8, printed verbatim with no transcoding, replacement
+    /// or added newline. Rendering chooses this payload over a text one. It exists for human mode
+    /// only: a reply carrying bytes is refused if rendered under `--json`, since a JSON fact can
+    /// carry a string but not arbitrary bytes.
+    pub fn raw_bytes(mut self, bytes: Vec<u8>) -> Self {
+        self.raw_bytes = Some(bytes);
+        self
+    }
+
     /// One field of the JSON envelope.
     pub fn fact(mut self, key: &str, value: Value) -> Self {
         self.facts.insert(key.to_string(), value);
@@ -178,7 +198,7 @@ impl Reply {
 
 /// Turn one argument vector (program name already removed) into a process exit code.
 pub fn run(argv: &[OsString]) -> i32 {
-    let mut stdout = |text: &str| write_stdout(text);
+    let mut stdout = |bytes: &[u8]| write_stdout(bytes);
     let mut stderr = |text: &str| write_stderr(text);
     finish(
         collect_args(argv).and_then(|arguments| dispatch(&arguments)),
@@ -195,15 +215,15 @@ pub fn run(argv: &[OsString]) -> i32 {
 fn finish(
     outcome: Result<Reply, Refusal>,
     json: bool,
-    stdout: &mut dyn FnMut(&str) -> io::Result<()>,
+    stdout: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     stderr: &mut dyn FnMut(&str),
 ) -> i32 {
     let rendered = outcome.and_then(|reply| {
         let code = if reply.ok { 0 } else { 1 };
-        render_reply(reply, json).map(|text| (text, code))
+        render_payload(reply, json).map(|bytes| (bytes, code))
     });
     match rendered {
-        Ok((text, code)) => emit(&text, stdout, stderr, code),
+        Ok((bytes, code)) => emit(&bytes, stdout, stderr, code),
         Err(refusal) if json => refuse_json(&refusal, stdout, stderr),
         Err(refusal) => {
             stderr(&format!("{refusal}\n"));
@@ -216,12 +236,12 @@ fn finish(
 /// landed and the reply said so, 1 for the reply's own failure verdict, the *same* code when the
 /// consumer is gone (`BrokenPipe`), and a `deccy: ` refusal at 1 for any other write error.
 fn emit(
-    text: &str,
-    stdout: &mut dyn FnMut(&str) -> io::Result<()>,
+    bytes: &[u8],
+    stdout: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     stderr: &mut dyn FnMut(&str),
     code: i32,
 ) -> i32 {
-    match stdout(text) {
+    match stdout(bytes) {
         Ok(()) => code,
         Err(error) if consumer_gone(&error) => code,
         Err(error) => {
@@ -237,7 +257,7 @@ fn emit(
 /// refusal is silent and still 1: never 0.
 fn refuse_json(
     refusal: &Refusal,
-    stdout: &mut dyn FnMut(&str) -> io::Result<()>,
+    stdout: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     stderr: &mut dyn FnMut(&str),
 ) -> i32 {
     let envelope = match encode_envelope(&refusal.to_value()) {
@@ -248,7 +268,7 @@ fn refuse_json(
             return 1;
         }
     };
-    match stdout(&envelope) {
+    match stdout(envelope.as_bytes()) {
         Ok(()) => 1,
         Err(error) if consumer_gone(&error) => {
             stderr(&format!("{refusal}\n"));
@@ -279,18 +299,18 @@ fn consumer_gone(error: &io::Error) -> bool {
 /// `EBADF` into success, which would hide a read-only fd 1 instead of refusing it. The duplicate is
 /// owned, so dropping it at the end of this function leaves the process's own fd 1 untouched.
 #[cfg(unix)]
-fn write_stdout(text: &str) -> io::Result<()> {
+fn write_stdout(bytes: &[u8]) -> io::Result<()> {
     use std::os::fd::AsFd;
 
     let stdout = io::stdout().lock();
     let mut file = std::fs::File::from(stdout.as_fd().try_clone_to_owned()?);
-    file.write_all(text.as_bytes())
+    file.write_all(bytes)
 }
 
 #[cfg(not(unix))]
-fn write_stdout(text: &str) -> io::Result<()> {
+fn write_stdout(bytes: &[u8]) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
-    stdout.write_all(text.as_bytes())?;
+    stdout.write_all(bytes)?;
     stdout.flush()
 }
 
@@ -452,19 +472,32 @@ fn version_reply() -> Reply {
 }
 
 /// Render a reply to the exact bytes one stdout write will carry: one fact per line, one raw
-/// payload unchanged, or one JSON object, each object terminated by a newline. A JSON reply that
-/// cannot be canonically encoded is refused here, where it is produced.
-fn render_reply(reply: Reply, json: bool) -> Result<String, Refusal> {
+/// text or byte payload unchanged, or one JSON object, each object terminated by a newline. A
+/// JSON reply that cannot be canonically encoded — including any raw byte payload — is refused
+/// here, where it is produced, so arbitrary bytes can never become a JSON fact.
+fn render_payload(reply: Reply, json: bool) -> Result<Vec<u8>, Refusal> {
     if !json {
+        if let Some(bytes) = reply.raw_bytes {
+            return Ok(bytes);
+        }
         if let Some(raw) = reply.raw {
-            return Ok(raw);
+            return Ok(raw.into_bytes());
         }
         let mut text = String::new();
         for line in reply.lines {
             text.push_str(&line);
             text.push('\n');
         }
-        return Ok(text);
+        return Ok(text.into_bytes());
+    }
+    if reply.raw_bytes.is_some() {
+        return Err(
+            Refusal::new("a raw byte payload cannot be put in a JSON envelope")
+                .with_evidence("fact: raw_bytes")
+                .with_evidence(
+                    "bytes are printed verbatim in human mode; --json carries facts only",
+                ),
+        );
     }
     let mut envelope = Map::new();
     envelope.insert("ok".to_string(), Value::Bool(reply.ok));
@@ -477,7 +510,23 @@ fn render_reply(reply: Reply, json: bool) -> Result<String, Refusal> {
         envelope.insert("verb".to_string(), Value::String(reply.verb.to_string()));
         envelope.extend(reply.facts);
     }
-    Ok(format!("{}\n", encode_envelope(&Value::Object(envelope))?))
+    Ok(format!("{}\n", encode_envelope(&Value::Object(envelope))?).into_bytes())
+}
+
+/// String view of the rendered payload for callers whose reply has a UTF-8 payload. A bytes
+/// payload with no string form must be taken from [`render_payload`] unchanged instead.
+#[cfg(test)]
+fn render_reply(reply: Reply, json: bool) -> Result<String, Refusal> {
+    let bytes = render_payload(reply, json)?;
+    String::from_utf8(bytes).map_err(|error| {
+        Refusal::new("rendered reply is not UTF-8")
+            .with_evidence(format!(
+                "utf-8 error at byte {}: {}",
+                error.utf8_error().valid_up_to(),
+                error
+            ))
+            .with_evidence("use render_payload for an exact byte payload")
+    })
 }
 
 /// Encode the one object a JSON payload prints, refusing anything canonical JSON cannot carry and
@@ -540,8 +589,8 @@ mod tests {
         let mut out = String::new();
         let mut err = String::new();
         let code = {
-            let mut stdout = |text: &str| {
-                out.push_str(text);
+            let mut stdout = |bytes: &[u8]| {
+                out.push_str(std::str::from_utf8(bytes).expect("UTF-8 test payload"));
                 Ok(())
             };
             let mut stderr = |text: &str| err.push_str(text);
@@ -563,8 +612,14 @@ mod tests {
             collected(&["--json", "list", "--", "--json"]),
             ["list", "--json", "--", "--json"]
         );
-        assert_eq!(collected(&["list", "--", "--json"]), ["list", "--", "--json"]);
-        assert_eq!(collected(&["--json", "--", "init"]), ["--", "init", "--json"]);
+        assert_eq!(
+            collected(&["list", "--", "--json"]),
+            ["list", "--", "--json"]
+        );
+        assert_eq!(
+            collected(&["--json", "--", "init"]),
+            ["--", "init", "--json"]
+        );
         assert!(collected(&["--json"]).is_empty());
     }
 
@@ -585,10 +640,7 @@ mod tests {
         let mut arguments = argv(&["show"]);
         arguments.push(non_utf8);
         let refusal = collect_args(&arguments).expect_err("a non-UTF-8 argument is refused");
-        assert!(
-            refusal.reason.to_lowercase().contains("utf-8"),
-            "{refusal}"
-        );
+        assert!(refusal.reason.to_lowercase().contains("utf-8"), "{refusal}");
         assert!(
             refusal.evidence.iter().any(|line| line.contains("2")),
             "{refusal}"
@@ -606,8 +658,17 @@ mod tests {
         assert_eq!(
             VERBS.iter().map(|verb| verb.name).collect::<Vec<_>>(),
             [
-                "init", "new", "show", "list", "describe", "rationale", "claim", "link",
-                "status", "validate", "explain",
+                "init",
+                "new",
+                "show",
+                "list",
+                "describe",
+                "rationale",
+                "claim",
+                "link",
+                "status",
+                "validate",
+                "explain",
             ],
         );
     }
@@ -627,7 +688,11 @@ mod tests {
         assert_eq!(envelope["verb"], json!("validate"));
         assert_eq!(envelope["problems"], json!(1));
         assert!(
-            envelope.as_object().expect("an object").get("error").is_none(),
+            envelope
+                .as_object()
+                .expect("an object")
+                .get("error")
+                .is_none(),
             "a failed reply is not a refusal: {envelope}"
         );
     }
@@ -673,7 +738,7 @@ mod tests {
         assert!(stdout.contains("\"problems\":1"), "{stdout}");
         assert_eq!(stdout.bytes().filter(|byte| *byte == b'\n').count(), 1);
 
-        let mut out = |_: &str| Err(io::ErrorKind::BrokenPipe.into());
+        let mut out = |_: &[u8]| Err(io::ErrorKind::BrokenPipe.into());
         let mut err = |_: &str| {};
         assert_eq!(finish(Ok(failed()), true, &mut out, &mut err), 1);
         assert_eq!(finish(Ok(failed()), false, &mut out, &mut err), 1);
@@ -699,12 +764,133 @@ mod tests {
     }
 
     #[test]
+    fn a_raw_bytes_payload_writes_once_and_keeps_the_broken_pipe_exit_code() {
+        let raw = b"first line\n\xff\x00last line".to_vec();
+        let reply = || Reply::new("show").raw_bytes(raw.clone());
+        assert_eq!(
+            render_payload(reply(), false).expect("human bytes"),
+            raw,
+            "a bytes payload is printed verbatim, with no added newline or transcoding"
+        );
+
+        // One payload leaves through one stdout call, with the outcome's own exit code.
+        let mut writes: Vec<Vec<u8>> = Vec::new();
+        let mut out = |bytes: &[u8]| {
+            writes.push(bytes.to_vec());
+            Ok(())
+        };
+        let mut err = String::new();
+        let mut stderr = |text: &str| err.push_str(text);
+        assert_eq!(finish(Ok(reply()), false, &mut out, &mut stderr), 0);
+        assert_eq!(writes, [raw.clone()], "one stdout write of the exact bytes");
+        assert_eq!(err, "", "a success is silent on stderr");
+
+        // A vanished consumer suppresses the payload but not the verdict: success stays 0.
+        let mut gone = |_: &[u8]| Err(io::ErrorKind::BrokenPipe.into());
+        let mut err = String::new();
+        let mut stderr = |text: &str| err.push_str(text);
+        assert_eq!(finish(Ok(reply()), false, &mut gone, &mut stderr), 0);
+        assert_eq!(err, "", "a broken pipe suppresses a success silently");
+        let mut err = String::new();
+        let mut stderr = |text: &str| err.push_str(text);
+        assert_eq!(
+            finish(Ok(reply().failed()), false, &mut gone, &mut stderr),
+            1,
+            "a failed verdict keeps its own code even with a broken pipe"
+        );
+        assert_eq!(err, "", "a failed reply is a report, not a refusal");
+
+        // Any other write error is a refusal at 1, named on stderr.
+        let mut unwritable = |_: &[u8]| Err(io::ErrorKind::PermissionDenied.into());
+        let mut err = String::new();
+        let mut stderr = |text: &str| err.push_str(text);
+        assert_eq!(finish(Ok(reply()), false, &mut unwritable, &mut stderr), 1);
+        assert!(err.contains("could not write to stdout"), "{err}");
+
+        // A suppressed refusal is still explained on stderr, with its exit code intact.
+        let mut err = String::new();
+        let mut stderr = |text: &str| err.push_str(text);
+        let refusal =
+            Refusal::new("node has no rationale to show").with_evidence("rationale: null");
+        assert_eq!(finish(Err(refusal), true, &mut gone, &mut stderr), 1);
+        assert!(err.contains("node has no rationale to show"), "{err}");
+        assert!(err.contains("rationale: null"), "{err}");
+    }
+
+    #[test]
+    fn a_raw_bytes_payload_is_refused_under_json_without_entering_the_envelope() {
+        let raw = b"\xff bytes".to_vec();
+        let refusal = render_reply(Reply::new("show").raw_bytes(raw.clone()), true)
+            .expect_err("a bytes payload has no JSON string form");
+        let text = refusal.to_string();
+        assert!(text.contains("raw_bytes"), "{text}");
+        assert!(text.contains("JSON"), "{text}");
+
+        let (code, stdout, stderr) =
+            run_captured(Ok(Reply::new("show").raw_bytes(raw.clone())), true);
+        assert_eq!(code, 1, "a JSON bytes payload is a refusal");
+        assert_eq!(stderr, "", "the JSON refusal is written to stdout");
+        assert!(stdout.contains("\"ok\":false"), "{stdout}");
+        assert!(stdout.contains("raw_bytes"), "{stdout}");
+        assert!(
+            !stdout.as_bytes().contains(&0xff),
+            "no raw bytes in the envelope"
+        );
+        let envelope: Value = serde_json::from_str(&stdout).expect("one JSON object");
+        assert_eq!(envelope["ok"], json!(false));
+        assert!(
+            !stdout.contains("record"),
+            "no payload fact leaked: {stdout}"
+        );
+    }
+
+    #[test]
+    fn a_string_payload_keeps_its_exact_human_bytes_and_its_json_facts() {
+        let reply = || {
+            Reply::new("list")
+                .line("ktvsvszp  decision  text  31ec1321  Title")
+                .fact("nodes", json!([{"id": "ktvsvszp"}]))
+        };
+        let human = b"ktvsvszp  decision  text  31ec1321  Title\n".to_vec();
+        assert_eq!(render_payload(reply(), false).expect("human"), human);
+
+        let (code, out, err) = run_captured(Ok(reply()), false);
+        assert_eq!(code, 0);
+        assert_eq!(out.as_bytes(), human.as_slice());
+        assert_eq!(err, "");
+
+        let (code, out, err) = run_captured(Ok(reply()), true);
+        assert_eq!(code, 0);
+        assert_eq!(err, "");
+        let envelope: Value = serde_json::from_str(&out).expect("one JSON object");
+        assert_eq!(envelope["ok"], json!(true));
+        assert_eq!(envelope["verb"], json!("list"));
+        assert_eq!(envelope["nodes"], json!([{"id": "ktvsvszp"}]));
+        assert!(envelope.get("lines").is_none(), "a fact reply is not help");
+
+        // The other String payload form is also verbatim in human mode and fact-free in JSON.
+        let raw = || Reply::new("status").raw("first\nsecond");
+        assert_eq!(
+            render_payload(raw(), false).expect("raw human"),
+            b"first\nsecond"
+        );
+        let (code, out, err) = run_captured(Ok(raw()), true);
+        assert_eq!(code, 0);
+        assert_eq!(err, "");
+        let envelope: Value = serde_json::from_str(&out).expect("one JSON object");
+        assert_eq!(envelope["verb"], json!("status"));
+        assert!(envelope.get("lines").is_none());
+    }
+
+    #[test]
     fn help_and_version_answers_render_in_both_modes() {
         let (code, stdout, stderr) = run_captured(Ok(help_reply()), false);
         assert_eq!(code, 0);
         assert_eq!(stderr, "");
         for verb in VERBS {
-            assert!(stdout.lines().any(|line| line.split_whitespace().any(|word| word == verb.name)));
+            assert!(stdout
+                .lines()
+                .any(|line| line.split_whitespace().any(|word| word == verb.name)));
         }
 
         let (code, stdout, stderr) = run_captured(Ok(help_reply()), true);
