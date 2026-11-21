@@ -64,8 +64,9 @@ when empty. An unknown or missing field is a refusal, never silently ignored.
 - `claims` — `path → BLAKE3("deccy-blob\n" ‖ bytes)`, one entry per line, sorted by path.
   Ownership plus a snapshot of what the node owns; the file must exist, and `--create` is the
   explicit way to make an empty one.
-- `head` / `tail` — one `{"at": …, "id": …}` pin per line, sorted by id, non-empty on connectors
-  and absent on decisions. Both ends are AND-sets.
+- `head` / `tail` — one `{"at": …, "id": …}` pin per line, sorted by id, absent on decisions and
+  possibly empty on a connector: `new` writes a skeleton connector with no ends, and `link` fills
+  them one end at a time. Both ends are AND-sets.
 
 Nothing records `supersedes` or `note`: those restated history the VCS can already answer.
 
@@ -194,7 +195,7 @@ Run this in an empty directory. Ids below are from one real run, clipped after e
 
 1. `deccy init` claims the store and reports what it can see (`vcs none` here).
 2. `mkdir -p notes`, write `notes/session.md`, then `deccy new --kind decision --type text --title "Keep the store in plain files" --claim notes/session.md` prints a new id. The file exists first, so the claim hashes bytes rather than an absence.
-3. A connector needs two ends, so `deccy new --kind decision --type text --title "Prose stays outside the record"` prints a second id; `deccy new --kind connector --type review-criteria --title "Every decision has a rationale" --tail <first id> --head <second id>` prints the connector id. Its pins are concrete digests, so a new connector is never stale.
+3. A connector pins the decision it concludes to the decisions it rests on, so `deccy new --kind decision --type text --title "Prose stays outside the record"` prints a second id; `deccy new --kind connector --type review-criteria --title "Every decision has a rationale" --tail <first id> --head <second id>` prints the connector id. Its pins are concrete digests, so a new connector is never stale. `--tail` and `--head` are optional: a connector written without them is a skeleton whose ends `deccy link` fills later.
 4. `deccy list` gives `id`, `kind`, `type`, a digest prefix and the title.
 5. `deccy status` gives counts and work items, ending in `vcs none`; it reports state, never failure.
 6. `deccy validate` gives one summary line, `valid 0 problems`.
@@ -228,7 +229,7 @@ connectors 1
 stale 0
 drift 0
 collisions 0
-orphans 1
+orphans 0
 no-rationale 3
 missing-claims 0
 missing-rationales 0
@@ -236,7 +237,6 @@ unpinned 0
 dangling 0
 cycles 0
 broken 0
-orphan srmtuwvw…
 no-rationale nxvtxptz…
 no-rationale srmtuwvw…
 no-rationale xvmlntvu…

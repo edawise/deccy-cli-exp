@@ -128,8 +128,9 @@ impl Record {
     }
 
     /// Read a record back, refusing any shape a writer could not have produced: an unknown or
-    /// missing field, a wrong JSON type, a bad id, hash, claim key, rationale path or pin, ends on
-    /// a decision, or missing ends on a connector.
+    /// missing field, a wrong JSON type, a bad id, hash, claim key, rationale path or pin, or ends
+    /// on a decision. A connector end of its own may be empty: a skeleton connector writes
+    /// `"head": []` and `"tail": []` before it is wired to anything.
     ///
     /// A hand-written `"at": "current"` pin is accepted here so a graph can load the node and
     /// report it as unpinned; [`Record::validate`] is the stricter check that names it as a
@@ -290,8 +291,8 @@ impl Record {
                 }
             }
             Kind::Connector => {
-                check_ends(&self.head, "head", &self.id, allow_unpinned)?;
-                check_ends(&self.tail, "tail", &self.id, allow_unpinned)?;
+                check_ends(&self.head, "head", allow_unpinned)?;
+                check_ends(&self.tail, "tail", allow_unpinned)?;
             }
         }
         Ok(())
@@ -432,15 +433,11 @@ fn read_pins(value: &Value, what: &'static str) -> Result<Vec<Pin>, Refusal> {
         .collect()
 }
 
-/// Ends are sorted by id and never repeat one: one end per named node, so a reader never has to
-/// guess which pin a node's state refers to. Both ends of a connector are non-empty.
-fn check_ends(ends: &[Pin], role: &str, id: &str, allow_unpinned: bool) -> Result<(), Refusal> {
-    if ends.is_empty() {
-        return Err(
-            Refusal::new(format!("a connector needs at least one {role} end"))
-                .with_evidence(format!("id: {id}")),
-        );
-    }
+/// One connector end: one pin per line, sorted by id, no repeated id, so a reader never has to
+/// guess which pin a node's state refers to. An end may be empty: a connector skeleton is written
+/// before its check exists, exactly as a decision skeleton is written before its rationale does.
+/// `role` names the end in any refusal.
+fn check_ends(ends: &[Pin], role: &str, allow_unpinned: bool) -> Result<(), Refusal> {
     let mut seen = BTreeSet::new();
     let mut previous: Option<&str> = None;
     for pin in ends {

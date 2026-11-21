@@ -348,21 +348,12 @@ fn prepare(root: &Path, args: &[String]) -> Result<Prepared, Refusal> {
 
     let heads = flags.values("head");
     let tails = flags.values("tail");
-    match kind {
-        Kind::Decision => {
-            for (flag, values) in [("--tail", &tails), ("--head", &heads)] {
-                if !values.is_empty() {
-                    return Err(Refusal::new(format!("a decision cannot carry {flag} ends"))
-                        .with_evidence(format!("offending flag: {flag}"))
-                        .with_evidence("only connectors carry head and tail ends"));
-                }
-            }
-        }
-        Kind::Connector => {
-            if heads.is_empty() && tails.is_empty() {
-                return Err(Refusal::new("a connector needs at least one end")
-                    .with_evidence("write --tail ID or --head ID")
-                    .with_evidence("both connector ends are non-empty"));
+    if kind == Kind::Decision {
+        for (flag, values) in [("--tail", &tails), ("--head", &heads)] {
+            if !values.is_empty() {
+                return Err(Refusal::new(format!("a decision cannot carry {flag} ends"))
+                    .with_evidence(format!("offending flag: {flag}"))
+                    .with_evidence("only connectors carry head and tail ends"));
             }
         }
     }

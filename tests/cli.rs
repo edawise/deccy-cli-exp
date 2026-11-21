@@ -763,9 +763,10 @@ fn a_skeleton_is_valid_then_rationale_and_a_pointer_clear_both_counts() {
         "the pointer names a real file with the source bytes"
     );
 
-    // §5 defines an orphan as a node nothing points at and that owns nothing. Writing prose
-    // cannot by itself make it non-orphan; a connector end is the CLI's way to point at it.
-    // The connector has prose and a claim of its own, so it is not itself orphaned.
+    // §5 defines an orphan by connection, not by ownership: a decision is connected when a
+    // connector end names it, and claims are what it touches rather than what it is wired to.
+    // Writing prose cannot by itself make it non-orphan; a connector end is the CLI's way to
+    // point at it. The connector's own ends connect it, so it is not itself orphaned.
     write_file(&dir, "probe.rs", b"claimed by the connector\n");
     let check = must_new_stdin(
         &dir,
@@ -799,6 +800,121 @@ fn a_skeleton_is_valid_then_rationale_and_a_pointer_clear_both_counts() {
         id,
         "something now points at the formerly orphaned node"
     );
+    summary(&ok(&run(&dir, &["validate"])), 0);
+}
+
+#[test]
+fn a_connector_skeleton_is_an_orphan_until_link_fills_both_ends() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+
+    let tail = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "The premise",
+        ],
+    );
+    let head = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "The conclusion",
+        ],
+    );
+    let check = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "connector",
+            "--type",
+            "ears",
+            "--title",
+            "Not wired yet",
+        ],
+    );
+    assert_eq!(record(&dir, &check)["head"], json!([]));
+    assert_eq!(record(&dir, &check)["tail"], json!([]));
+    // A connector with no ends is a skeleton, not a malformed record.
+    summary(&ok(&run(&dir, &["validate"])), 0);
+    let before = ok(&run(&dir, &["status"]));
+    count(&before, "orphans", 3);
+    contains(&before, &format!("orphan {check}"));
+
+    // One end is enough to connect the connector, and it names the node at that end; the other
+    // decision is still a stray.
+    ok(&run(&dir, &["link", &check, "--tail", &tail]));
+    let half = ok(&run(&dir, &["status"]));
+    count(&half, "orphans", 1);
+    absent(&half, &format!("orphan {check}"));
+    contains(&half, &format!("orphan {head}"));
+
+    ok(&run(&dir, &["link", &check, "--head", &head]));
+    let after = ok(&run(&dir, &["status"]));
+    count(&after, "orphans", 0);
+    assert_eq!(
+        record(&dir, &check)["head"][0]["id"]
+            .as_str()
+            .expect("head pin"),
+        head
+    );
+    assert_eq!(
+        record(&dir, &check)["tail"][0]["id"]
+            .as_str()
+            .expect("tail pin"),
+        tail
+    );
+    summary(&ok(&run(&dir, &["validate"])), 0);
+}
+
+#[test]
+fn a_root_connector_named_by_nothing_is_connected_by_its_own_ends() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+
+    let goal = must_new(
+        &dir,
+        &[
+            "new", "--kind", "decision", "--type", "text", "--title", "Goal",
+        ],
+    );
+    let premise = must_new(
+        &dir,
+        &[
+            "new", "--kind", "decision", "--type", "text", "--title", "Premise",
+        ],
+    );
+    let root = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "connector",
+            "--type",
+            "review-criteria",
+            "--title",
+            "The top of the graph",
+            "--tail",
+            &premise,
+            "--head",
+            &goal,
+        ],
+    );
+
+    let text = ok(&run(&dir, &["status"]));
+    count(&text, "orphans", 0);
+    absent(&text, &format!("orphan {root}"));
     summary(&ok(&run(&dir, &["validate"])), 0);
 }
 

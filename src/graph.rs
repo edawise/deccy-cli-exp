@@ -49,7 +49,9 @@ pub struct Graph {
     pub missing_claims: Vec<MissingClaim>,
     /// Rationale pointers whose files are absent or cannot be read.
     pub missing_rationales: Vec<MissingRationale>,
-    /// Nodes nothing points at and that own no file.
+    /// Nodes with no connection of their own: a decision no connector end names, or a connector
+    /// with no ends at all. Claims are what a node touches, not what it is wired to, so owning a
+    /// file does not connect a decision and does not empty a connector.
     pub orphans: Vec<String>,
     /// Nodes whose rationale pointer is `null`; a status category, never a problem.
     pub no_rationale: Vec<String>,
@@ -464,9 +466,17 @@ impl Graph {
         }
 
         let cycles = find_cycles(&nodes);
+        // A node is connected either by being named or by naming; each kind has only one of those
+        // ways. A decision is the target of a connector end and never has ends itself, so it is
+        // orphaned when no end names it. A connector carries its connection in its own record, so
+        // it is orphaned when both ends are empty — nothing points at a root connector, and a
+        // root connector is the goal of the graph, not a stray.
         let orphans: Vec<String> = nodes
             .iter()
-            .filter(|(id, node)| !referenced.contains(*id) && node.claims.is_empty())
+            .filter(|(id, node)| match node.record.kind {
+                Kind::Decision => !referenced.contains(*id),
+                Kind::Connector => node.record.head.is_empty() && node.record.tail.is_empty(),
+            })
             .map(|(id, _)| id.clone())
             .collect();
         let no_rationale: Vec<String> = nodes

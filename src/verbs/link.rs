@@ -3,11 +3,12 @@
 //!
 //! Everything that can be refused is decided before the first byte is written: the connector id
 //! is resolved against the ids on disk, the node is read and must be a connector, every named end
-//! is resolved and pinned at its target's current §4 digest, a self-pin or an empty resulting end
-//! is refused, and — only when an end is actually being changed — the resulting ends are checked
-//! for a cycle over head ends, tail ends or a mix of both. `--repin` changes no edges, so a cycle
-//! already in the store is not one this command could create and cannot block it. Only then is
-//! the record rebuilt, validated and published.
+//! is resolved and pinned at its target's current §4 digest, a self-pin is refused, and — only
+//! when an end is actually being changed — the resulting ends are checked for a cycle over head
+//! ends, tail ends or a mix of both. An end may be left empty (`--tail` and `--head` name only the
+//! ends being replaced), so a skeleton connector gains its ends one at a time. `--repin` changes
+//! no edges, so a cycle already in the store is not one this command could create and cannot
+//! block it. Only then is the record rebuilt, validated and published.
 //!
 //! Pins always carry a concrete digest. `--repin` recomputes each existing pin from the target's
 //! canonical record plus that target's rationale bytes — the same value `graph` reports and
@@ -137,17 +138,12 @@ fn prepare(
                 .with_evidence("choose a different end node"));
         }
     }
-    if new_heads.is_empty() || new_tails.is_empty() {
-        let end = if new_heads.is_empty() { "head" } else { "tail" };
-        return Err(
-            Refusal::new(format!("a connector needs at least one {end} end"))
-                .with_evidence(format!("connector: {id}"))
-                .with_evidence("both ends are non-empty AND-sets"),
-        );
-    }
-    // Only a command that replaces an end can create a cycle. `--repin` rewrites digests in the
-    // existing pins and never rewrites an edge, so a cycle that is already in the store must not
-    // refuse it. The self-pin check above still applies to both paths.
+    // An end may be left empty: a skeleton connector has none, and `link` fills one end at a
+    // time. An empty end is not refused — `graph` reports a connector with both ends empty as an
+    // orphan, which is a status category rather than a malformed record. Only a command that
+    // replaces an end can create a cycle. `--repin` rewrites digests in the existing pins and
+    // never rewrites an edge, so a cycle that is already in the store must not refuse it. The
+    // self-pin check above still applies to both paths.
     if !tails.is_empty() || !heads.is_empty() {
         if let Some(cycle) = find_cycle(id, &graph, &new_heads, &new_tails) {
             return Err(Refusal::new(format!(

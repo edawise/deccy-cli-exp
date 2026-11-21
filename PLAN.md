@@ -100,8 +100,8 @@ never silently ignored.
   the node owns. Sorted by path, one entry per line so a merge sees set elements. The value is
   always the hash of content that is really there: `--create` is the one way a verb makes the file
   (empty, with its parent directory required to exist), so the hash never describes an absence.
-- **`tail` / `head`** — connector ends, `(id, digest)` pins, sorted, non-empty on connectors and
-  absent on decisions. Both ends mean AND.
+- **`tail` / `head`** — connector ends, `(id, digest)` pins, sorted, absent on decisions and
+  possibly empty on a connector (a skeleton is written before it is wired). Both ends mean AND.
 - **No `supersedes`, and no `note`.** Both are history kept in the record. `supersedes` restated
   the version chain; `note` restated "what changed" for one node. With a VCS readable (§6) the
   ancestry is already there, and per-file history gives every node its own changelog. Without one,
@@ -188,9 +188,14 @@ Notes worth pinning now:
   --refresh`. A connector whose check is not written yet needs none of that: it is a connector with
   `claims: {}` — the vision's "declared dependency, check pending".
 - **`claim --refresh` is the same act for artifacts.** It re-snapshots every claim hash of one node.
-- **An orphan is a node nothing points at and that owns nothing**: no connector end names it and it
-  has no claims. `status` lists orphans and rationale-less nodes because both are the shape a
-  half-finished decision has, and neither is malformed, so neither fails `validate`.
+- **An orphan is a node with no connection of its own**, and each kind has exactly one way to be
+  connected: a decision is connected when some connector end names it, and a connector is
+  connected when it has ends. So a decision no connector names is an orphan *even if it owns
+  files* (a claim is what a node touches, not what it is wired to), and a connector with an empty
+  `head` and `tail` is an orphan *even though nothing was ever going to point at it*. A root
+  connector — the graph's goal, named by nothing — is connected by its own ends and is not an
+  orphan. `status` lists orphans and rationale-less nodes because both are the shape a
+  half-finished node has, and neither is malformed, so neither fails `validate`.
 - **`new` writes pins at the targets' current digests**, so a brand-new connector is never stale.
 - **`status` never exits 1**, and `validate` never reports drift. One verb answers "what is the
   state", the other "is the store well-formed".
@@ -284,8 +289,11 @@ The first six need no VCS, and must pass with `.jj/` and `.git/` absent:
    problem and counts the node as broken rather than absent.
 6. **Determinism.** With `DECCY_ID_SEED`, a fresh `init` reproduces the same ids in the same order.
 7. **A skeleton and an orphan.** `new` with no `--rationale` writes one file, no rationale, and the
-   node is valid; `status` counts it as `no-rationale` and, if nothing points at it, as an orphan.
-   `rationale <id>` creates the file and the pointer; `status` clears both counts.
+   node is valid; `status` counts it as `no-rationale` and, with no connector end naming it, as an
+   orphan. `rationale <id>` creates the file and the pointer, clearing `no-rationale`; an orphan
+   clears only when a connector end names it. A connector written with no `--tail` and no `--head`
+   is a skeleton too: valid, counted as an orphan, and `link <connector> --tail ID --head ID`
+   clears that count without ever making the record malformed.
 8. **`--create`.** `claim --create` on an absent path makes the empty file and records the
    empty-file hash; writing into the file drifts; `claim --refresh` clears it. Without `--create`
    the same claim is refused naming the path, so a typo is still refuse-by-name.

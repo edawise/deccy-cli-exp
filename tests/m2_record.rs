@@ -227,12 +227,20 @@ fn connector_constructs_and_validates_with_both_ends() {
 }
 
 #[test]
-fn connector_refuses_empty_unsorted_and_repeated_ends_by_name() {
-    let empty_head = connector_with(vec![], vec![Pin::new(TAIL_ID, PIN_TAIL_AT)]).refusal();
-    assert_refusal_names(&empty_head, "head");
+fn a_connector_skeleton_has_empty_ends_and_a_wired_one_refuses_bad_ends_by_name() {
+    // An end may be empty: a connector is written before its check exists, one end at a time.
+    let skeleton = connector_with(vec![], vec![]).unwrap_or_else(|error| panic!("{error}"));
+    skeleton
+        .validate()
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(skeleton.head.is_empty() && skeleton.tail.is_empty());
 
-    let empty_tail = connector_with(vec![Pin::new(HEAD_A_ID, PIN_A_AT)], vec![]).refusal();
-    assert_refusal_names(&empty_tail, "tail");
+    let half_wired = connector_with(vec![], vec![Pin::new(TAIL_ID, PIN_TAIL_AT)])
+        .unwrap_or_else(|error| panic!("{error}"));
+    half_wired
+        .validate()
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(half_wired.head.is_empty());
 
     let unsorted_head = connector_with(
         vec![Pin::new(HEAD_B_ID, PIN_B_AT), Pin::new(HEAD_A_ID, PIN_A_AT)],

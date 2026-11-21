@@ -172,7 +172,7 @@ fn assert_no_cycle(graph: &Graph) {
 }
 
 #[test]
-fn a_clean_graph_has_no_findings_and_exposes_the_computed_digest_and_owner() {
+fn a_clean_graph_has_no_problems_and_exposes_the_computed_digest_and_owner() {
     let temp = fixture();
     let root = temp.path();
 
@@ -210,7 +210,9 @@ fn a_clean_graph_has_no_findings_and_exposes_the_computed_digest_and_owner() {
     assert!(graph.broken.is_empty());
     assert!(graph.missing_claims.is_empty());
     assert!(graph.missing_rationales.is_empty());
-    assert!(graph.orphans.is_empty());
+    // Owning a file is not a connection: a decision no connector end names is disconnected, and
+    // that is a status report rather than a problem.
+    assert_eq!(graph.orphans, vec![DECISION.to_string()]);
     assert!(graph.no_rationale.is_empty());
     assert_no_problems(&graph);
 }
@@ -707,9 +709,10 @@ fn a_rationale_less_node_is_counted_but_is_not_malformed() {
     let graph = load(root);
     assert_eq!(graph.no_rationale, vec![DECISION.to_string()]);
     assert!(graph.missing_rationales.is_empty());
-    assert!(
-        graph.orphans.is_empty(),
-        "it owns a file, so it is not an orphan"
+    assert_eq!(
+        graph.orphans,
+        vec![DECISION.to_string()],
+        "it owns a file, but a claim is not a connector end"
     );
     assert_no_problems(&graph);
 }
@@ -860,7 +863,11 @@ fn status_reports_and_problems_stay_in_their_own_categories() {
     assert_eq!(graph.drift.len(), 1);
     assert_eq!(graph.stale.len(), 0);
     assert_eq!(graph.unpinned.len(), 0);
-    assert_eq!(graph.orphans.len(), 0);
+    assert_eq!(
+        graph.orphans.len(),
+        2,
+        "neither decision is named by a connector end"
+    );
     assert_eq!(graph.no_rationale.len(), 0);
     assert_eq!(codes(&graph), vec!["collision"]);
     // `unpinned` is the exception: it is counted in status AND is a validate problem.

@@ -843,18 +843,6 @@ fn every_new_refusal_leaves_the_whole_tree_byte_identical() {
         &[
             "new",
             "--kind",
-            "connector",
-            "--type",
-            "ears",
-            "--title",
-            "X",
-        ],
-        &["connector", "end"],
-    );
-    check(
-        &[
-            "new",
-            "--kind",
             "decision",
             "--type",
             "text",
@@ -1381,11 +1369,11 @@ fn new_refuses_ends_on_a_decision() {
 }
 
 #[test]
-fn new_connector_without_ends_refuses() {
+fn new_connector_without_ends_writes_a_skeleton_that_is_an_orphan() {
     let dir = TempDir::new().expect("TempDir");
     must_init(&dir);
 
-    let output = run(
+    let id = must_new(
         &dir,
         &[
             "new",
@@ -1394,16 +1382,18 @@ fn new_connector_without_ends_refuses() {
             "--type",
             "ears",
             "--title",
-            "No ends",
+            "No ends yet",
         ],
     );
-    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
-    human_refusal(&output, &["connector"]);
-    assert!(
-        stderr.contains("end") || stderr.contains("head") || stderr.contains("tail"),
-        "the refusal says which field is missing: {stderr:?}"
-    );
-    assert!(entries(&nodes_dir(&dir)).is_empty());
+    // Both ends are present and empty: a connector skeleton is a valid node, exactly as a
+    // decision skeleton is, and the graph reports it as an orphan rather than a problem.
+    assert_eq!(record(&dir, &id)["head"], json!([]));
+    assert_eq!(record(&dir, &id)["tail"], json!([]));
+    assert_eq!(one_line(&run(&dir, &["validate"])), "valid 0 problems");
+    let text = stdout(&run(&dir, &["status"]));
+    assert!(text.contains("connectors 1\n"), "{text}");
+    assert!(text.contains("orphans 1\n"), "{text}");
+    assert!(text.contains(&format!("orphan {id}\n")), "{text}");
 }
 
 // ---------------------------------------------------------------- determinism
