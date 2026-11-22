@@ -521,3 +521,158 @@ fn a_non_utf8_argument_is_refused_by_name_instead_of_panicking() {
     );
     assert!(!stderr.contains("panicked"), "{stderr:?}");
 }
+
+// ---------------------------------------------------------------- aliases and short flags
+
+const ALIASES: [(&str, &str); 13] = [
+    ("ls", "list"),
+    ("st", "status"),
+    ("check", "validate"),
+    ("owner", "explain"),
+    ("prose", "rationale"),
+    ("desc", "describe"),
+    ("n", "new"),
+    ("c", "claim"),
+    ("d", "describe"),
+    ("e", "explain"),
+    ("i", "init"),
+    ("r", "rationale"),
+    ("v", "validate"),
+];
+
+#[test]
+fn verb_aliases_resolve_to_the_canonical_verb_everywhere() {
+    let dir = TempDir::new().expect("TempDir");
+
+    for (alias, canonical) in ALIASES {
+        let output = run(&dir, &["help", alias]);
+        assert_eq!(code(&output), 0, "help {alias} succeeds: {output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains(&format!("deccy {canonical} —")),
+            "{alias} resolves to {canonical}: {text}"
+        );
+        assert!(
+            text.contains(&format!("alias: {alias} → {canonical}")),
+            "the alias is named in its own help: {text}"
+        );
+
+        let json = run(&dir, &["-j", "help", alias]);
+        assert_eq!(code(&json), 0);
+        let envelope = one_json(&json);
+        let lines = envelope["lines"].as_array().expect("help lines");
+        assert!(
+            lines.iter().any(|line| line
+                .as_str()
+                .is_some_and(|text| text.contains(&format!("alias: {alias} → {canonical}")))),
+            "alias help survives JSON: {envelope}"
+        );
+    }
+
+    // A canonical verb and its alias answer byte-identically, in both modes.
+    for (alias, canonical) in [("ls", "list"), ("st", "status"), ("check", "validate")] {
+        for prefix in [&[] as &[&str], &["-j"] as &[&str]] {
+            let mut short = prefix.to_vec();
+            short.push(alias);
+            let mut long = prefix.to_vec();
+            long.push(canonical);
+            let a = run(&dir, &short);
+            let b = run(&dir, &long);
+            assert_eq!(code(&a), code(&b), "{short:?} vs {long:?}");
+            assert_eq!(a.stdout, b.stdout, "{short:?} vs {long:?}");
+            assert_eq!(a.stderr, b.stderr, "{short:?} vs {long:?}");
+        }
+    }
+
+    // The two first letters with two possible verbs are still refused, as are near misses.
+    for word in ["l", "s", "stats", "val", "initialize"] {
+        human_refusal(&run(&dir, &[word]), word);
+    }
+}
+
+#[test]
+fn short_flags_are_explicit_aliases_and_undeclared_ones_are_refused() {
+    let dir = TempDir::new().expect("TempDir");
+
+    let pairs: [(&[&str], &[&str]); 2] = [(&["-h"], &["--help"]), (&["-V"], &["--version"])];
+    for (short, long) in pairs {
+        let a = run(&dir, short);
+        let b = run(&dir, long);
+        assert_eq!(code(&a), code(&b));
+        assert_eq!(a.stdout, b.stdout, "{short:?} vs {long:?}");
+    }
+    let leading = run(&dir, &["-j", "help"]);
+    let trailing = run(&dir, &["help", "--json"]);
+    assert_eq!(leading.stdout, trailing.stdout);
+    assert_eq!(leading.stderr, trailing.stderr);
+
+    let new_help = run(&dir, &["help", "new"]);
+    let text = String::from_utf8_lossy(&new_help.stdout);
+    for needle in [
+        "-d(decision)",
+        "-c(connector)",
+        "-C",
+        "-k",
+        "-t",
+        "-T",
+        "-p",
+        "-r",
+    ] {
+        assert!(text.contains(needle), "{needle} missing from {text}");
+    }
+
+    assert_eq!(code(&run(&dir, &["i"])), 0, "init via its alias");
+    let decision = run(&dir, &["n", "-d", "-t", "text", "-T", "Presets", "-j"]);
+    assert_eq!(
+        code(&decision),
+        0,
+        "a preset kind writes a node: {decision:?}"
+    );
+    let id = one_json(&decision)["id"]
+        .as_str()
+        .expect("a new node id")
+        .to_string();
+    let shown = run(&dir, &["show", &id, "-j"]);
+    assert_eq!(one_json(&shown)["record"]["kind"], "decision");
+
+    // `-k -c` is the same connector as the `-c` preset, and `-C` still means --create.
+    let connector = run(
+        &dir,
+        &["n", "-k", "-c", "-t", "text", "-T", "Value form", "-j"],
+    );
+    assert_eq!(code(&connector), 0, "{connector:?}");
+    let connector_id = one_json(&connector)["id"].as_str().unwrap().to_string();
+    let shown = run(&dir, &["show", &connector_id, "-j"]);
+    assert_eq!(one_json(&shown)["record"]["kind"], "connector");
+
+    std::fs::create_dir(dir.path().join("notes")).expect("mkdir notes");
+    let created = run(
+        &dir,
+        &[
+            "n",
+            "-d",
+            "-t",
+            "text",
+            "-T",
+            "Create",
+            "-C",
+            "-p",
+            "notes/new.md",
+        ],
+    );
+    assert_eq!(code(&created), 0, "{created:?}");
+    assert!(
+        dir.path().join("notes/new.md").is_file(),
+        "-C created the file"
+    );
+
+    for bad in ["-x", "-hj", "-D"] {
+        human_refusal(&run(&dir, &["list", bad]), bad);
+    }
+    let unknown = run(&dir, &["list", "-x"]);
+    let refusal = String::from_utf8_lossy(&unknown.stderr);
+    assert!(
+        refusal.contains("short: -h -j"),
+        "the refusal names the declared short flags: {refusal}"
+    );
+}

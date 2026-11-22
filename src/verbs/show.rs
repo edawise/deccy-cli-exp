@@ -21,7 +21,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::canonical;
-use crate::flags::Flags;
+use crate::flags::{Alias, Flags};
 use crate::ids;
 use crate::record;
 use crate::refusal::Refusal;
@@ -32,9 +32,16 @@ use crate::Reply;
 const VALUED: &[&str] = &[];
 const SWITCHES: &[&str] = &["rationale", "help", "json"];
 
+/// Short spellings for this verb's flags; help reads the same table.
+pub const SHORT: &[Alias] = &[
+    Alias::switch("-r", "rationale"),
+    Alias::switch("-h", "help"),
+    Alias::switch("-j", "json"),
+];
+
 /// Parse argv and answer either in the JSON envelope or with the exact bytes on disk.
 pub fn run(args: &[String]) -> Result<Reply, Refusal> {
-    let flags = Flags::parse(args, VALUED, SWITCHES)?;
+    let flags = Flags::parse_with_aliases(args, VALUED, SWITCHES, SHORT)?;
     if flags.has("help") {
         return Ok(Reply::help("show").line("usage: deccy show <id> [--rationale] [--json]"));
     }

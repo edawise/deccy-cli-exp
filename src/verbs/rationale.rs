@@ -21,7 +21,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use crate::flags::Flags;
+use crate::flags::{Alias, Flags};
 use crate::ids;
 use crate::record;
 use crate::refusal::Refusal;
@@ -31,6 +31,14 @@ use crate::Reply;
 /// `rationale` accepts a source, a pointer, and the two universal switches.
 const VALUED: &[&str] = &["file", "path"];
 const SWITCHES: &[&str] = &["help", "json"];
+
+/// Short spellings for this verb's flags; help reads the same table.
+pub const SHORT: &[Alias] = &[
+    Alias::valued("-f", "file"),
+    Alias::valued("-p", "path"),
+    Alias::switch("-h", "help"),
+    Alias::switch("-j", "json"),
+];
 
 fn io_refusal(action: &str, path: &Path, error: &io::Error) -> Refusal {
     Refusal::new(format!("could not {action} {}", path.display()))
@@ -293,7 +301,7 @@ fn edit(root: &Path, node: &store::Node, id: &str, pointer: &str) -> Result<Repl
 
 /// Turn one argv into the id and pointer this verb reported.
 pub fn run(args: &[String]) -> Result<Reply, Refusal> {
-    let flags = Flags::parse(args, VALUED, SWITCHES)?;
+    let flags = Flags::parse_with_aliases(args, VALUED, SWITCHES, SHORT)?;
     if flags.has("help") {
         return Ok(
             Reply::help("rationale").line("usage: deccy rationale <id> [--file P|-] [--path P]")

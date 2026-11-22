@@ -18,7 +18,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map as JsonMap, Value};
 
-use crate::flags::Flags;
+use crate::flags::{Alias, Flags};
 use crate::graph::Graph;
 use crate::ids;
 use crate::record;
@@ -29,6 +29,15 @@ use crate::Reply;
 /// `claim` takes many positional paths and one repeatable value flag; the rest are switches.
 const VALUED: &[&str] = &["release"];
 const SWITCHES: &[&str] = &["create", "refresh", "help", "json"];
+
+/// Short spellings for this verb's flags; help reads the same table.
+pub const SHORT: &[Alias] = &[
+    Alias::switch("-c", "create"),
+    Alias::switch("-f", "refresh"),
+    Alias::valued("-r", "release"),
+    Alias::switch("-h", "help"),
+    Alias::switch("-j", "json"),
+];
 
 /// One claim decided in [`prepare`]. `create` is true only for an absent regular-file path whose
 /// parent already exists and whose key passed every other check while `--create` was set.
@@ -247,7 +256,7 @@ fn check_owner(graph: &Graph, path: &str, id: &str) -> Result<(), Refusal> {
 
 /// Validate everything, decide everything, write nothing.
 fn prepare(root: &Path, args: &[String]) -> Result<Prepared, Refusal> {
-    let flags = Flags::parse(args, VALUED, SWITCHES)?;
+    let flags = Flags::parse_with_aliases(args, VALUED, SWITCHES, SHORT)?;
     let mut positionals = flags.positionals().iter();
     let prefix =
         match positionals.next() {
@@ -394,7 +403,7 @@ fn commit(root: &Path, prepared: Prepared) -> Result<Value, Refusal> {
 
 /// One id fact plus one fact per claim, in path order.
 pub fn run(args: &[String]) -> Result<Reply, Refusal> {
-    let flags = Flags::parse(args, VALUED, SWITCHES)?;
+    let flags = Flags::parse_with_aliases(args, VALUED, SWITCHES, SHORT)?;
     if flags.has("help") {
         return Ok(Reply::help("claim").line(
             "usage: deccy claim <id> [<path>]... [--create] [--refresh] [--release <path>]...",

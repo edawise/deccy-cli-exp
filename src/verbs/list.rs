@@ -15,7 +15,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use crate::flags::Flags;
+use crate::flags::{Alias, Flags, COMMON};
 use crate::graph::Graph;
 use crate::refusal::Refusal;
 use crate::store;
@@ -24,6 +24,9 @@ use crate::Reply;
 /// `list` has no valued flags; `--help` and `--json` are the two switches it accepts.
 const VALUED: &[&str] = &[];
 const SWITCHES: &[&str] = &["help", "json"];
+
+/// Short spellings for this verb's flags; help reads the same table.
+pub const SHORT: &[Alias] = COMMON;
 
 /// One projected node. `digest8` is already abbreviated here so the human and JSON answers
 /// cannot disagree about it.
@@ -38,7 +41,7 @@ struct Row {
 
 /// Parse argv, then answer with five columns per node or the same rows as a JSON fact.
 pub fn run(args: &[String]) -> Result<Reply, Refusal> {
-    let flags = Flags::parse(args, VALUED, SWITCHES)?;
+    let flags = Flags::parse_with_aliases(args, VALUED, SWITCHES, SHORT)?;
     if flags.has("help") {
         return Ok(Reply::help("list").line("usage: deccy list [--json]"));
     }

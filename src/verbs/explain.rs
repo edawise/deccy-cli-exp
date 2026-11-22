@@ -18,7 +18,7 @@ use std::path::Path;
 
 use serde_json::json;
 
-use crate::flags::Flags;
+use crate::flags::{Alias, Flags, COMMON};
 use crate::graph::Graph;
 use crate::refusal::Refusal;
 use crate::vcs;
@@ -28,9 +28,12 @@ use crate::Reply;
 const VALUED: &[&str] = &[];
 const SWITCHES: &[&str] = &["help", "json"];
 
+/// Short spellings for this verb's flags; help reads the same table.
+pub const SHORT: &[Alias] = COMMON;
+
 /// Resolve the path to exactly one owner, then add file history if a VCS is readable.
 pub fn run(args: &[String]) -> Result<Reply, Refusal> {
-    let flags = Flags::parse(args, VALUED, SWITCHES)?;
+    let flags = Flags::parse_with_aliases(args, VALUED, SWITCHES, SHORT)?;
     if flags.has("help") {
         return Ok(Reply::help("explain").line("usage: deccy explain <path> [--json]"));
     }

@@ -19,7 +19,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::flags::Flags;
+use crate::flags::{Alias, Flags};
 use crate::graph::Graph;
 use crate::ids;
 use crate::record::{self, Kind, Pin, Record};
@@ -39,6 +39,21 @@ const VALUED: &[&str] = &[
     "rationale",
 ];
 const SWITCHES: &[&str] = &["create", "help", "json"];
+
+/// Short spellings for this verb's flags; help reads the same table. `-d` and `-c` are presets
+/// that set the `kind` value, so `-k decision` and `-d` end up as the same fact.
+pub const SHORT: &[Alias] = &[
+    Alias::valued("-k", "kind"),
+    Alias::preset("-d", "kind", "decision"),
+    Alias::preset("-c", "kind", "connector"),
+    Alias::valued("-t", "type"),
+    Alias::valued("-T", "title"),
+    Alias::valued("-p", "claim"),
+    Alias::valued("-r", "rationale"),
+    Alias::switch("-C", "create"),
+    Alias::switch("-h", "help"),
+    Alias::switch("-j", "json"),
+];
 
 /// The one spelling `deccy` chooses for prose when it has to; any other name under `rationale/`
 /// is equally valid once a record points at it.
@@ -69,7 +84,7 @@ struct ClaimPlan {
 
 /// Turn one argv into the one fact `new` prints: a bare id in human mode, the `id` fact in JSON.
 pub fn run(args: &[String]) -> Result<Reply, Refusal> {
-    let flags = Flags::parse(args, VALUED, SWITCHES)?;
+    let flags = Flags::parse_with_aliases(args, VALUED, SWITCHES, SHORT)?;
     if flags.has("help") {
         return Ok(Reply::help("new").line(
             "usage: deccy new --kind K --type T --title T [--claim P]... [--create] [--tail ID]... [--head ID]... [--rationale FILE|-]",
@@ -334,14 +349,22 @@ fn pin_for(prefix: &str, items: &[(String, ())], graph: &Graph) -> Result<Pin, R
 /// Validate everything and decide everything. This function performs no writes at all, including
 /// no `--create` writes, so any refusal here leaves the working directory byte-identical.
 fn prepare(root: &Path, args: &[String]) -> Result<Prepared, Refusal> {
-    let flags = Flags::parse(args, VALUED, SWITCHES)?;
+    let flags = Flags::parse_with_aliases(args, VALUED, SWITCHES, SHORT)?;
     if let Some(extra) = flags.positionals().first() {
         return Err(Refusal::new("new takes no positional arguments")
             .with_evidence(format!("unexpected: {extra:?}"))
-            .with_evidence("flags are written --name <value> or --name=<value>"));
+            .with_evidence(
+                "flags are written --name <value>, --name=<value> or a declared short flag",
+            ));
     }
 
     let kind_text = required(&flags, "kind")?;
+    // `-k -d` and `--kind -c` spell the same presets as the standalone `-d` and `-c` flags.
+    let kind_text = match kind_text {
+        "-d" => "decision",
+        "-c" => "connector",
+        other => other,
+    };
     let kind_type = required(&flags, "type")?;
     let title = required(&flags, "title")?;
     let kind = Kind::parse(kind_text)?;

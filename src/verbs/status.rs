@@ -16,7 +16,7 @@ use std::path::Path;
 
 use serde_json::json;
 
-use crate::flags::Flags;
+use crate::flags::{Alias, Flags, COMMON};
 use crate::graph::Graph;
 use crate::refusal::Refusal;
 use crate::store;
@@ -26,6 +26,9 @@ use crate::Reply;
 /// `status` takes no valued flags; `--help` and `--json` are the two switches it accepts.
 const VALUED: &[&str] = &[];
 const SWITCHES: &[&str] = &["help", "json"];
+
+/// Short spellings for this verb's flags; help reads the same table.
+pub const SHORT: &[Alias] = COMMON;
 
 /// The store-relative prefix every node file at a revision carries.
 const NODE_PREFIX: &str = ".deccy/nodes";
@@ -41,7 +44,7 @@ struct VcsDiff {
 
 /// Answer with every count, every detail line and the VCS section, in that order.
 pub fn run(args: &[String]) -> Result<Reply, Refusal> {
-    let flags = Flags::parse(args, VALUED, SWITCHES)?;
+    let flags = Flags::parse_with_aliases(args, VALUED, SWITCHES, SHORT)?;
     if flags.has("help") {
         return Ok(Reply::help("status").line("usage: deccy status [--json]"));
     }

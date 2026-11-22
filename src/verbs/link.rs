@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::Value;
 
 use crate::canonical;
-use crate::flags::Flags;
+use crate::flags::{Alias, Flags};
 use crate::graph::Graph;
 use crate::ids;
 use crate::record::{Kind, Pin, Record};
@@ -41,6 +41,15 @@ use crate::Reply;
 const VALUED: &[&str] = &["tail", "head"];
 const SWITCHES: &[&str] = &["repin", "help", "json"];
 
+/// Short spellings for this verb's flags; help reads the same table.
+pub const SHORT: &[Alias] = &[
+    Alias::valued("-T", "tail"),
+    Alias::valued("-H", "head"),
+    Alias::switch("-r", "repin"),
+    Alias::switch("-h", "help"),
+    Alias::switch("-j", "json"),
+];
+
 /// A decided write: the connector id and the exact record bytes to publish.
 struct Prepared {
     id: String,
@@ -49,7 +58,7 @@ struct Prepared {
 
 /// Parse argv, decide the new record and publish it. No refusal can happen after the write.
 pub fn run(args: &[String]) -> Result<Reply, Refusal> {
-    let flags = Flags::parse(args, VALUED, SWITCHES)?;
+    let flags = Flags::parse_with_aliases(args, VALUED, SWITCHES, SHORT)?;
     if flags.has("help") {
         return Ok(Reply::help("link")
             .line("usage: deccy link <connector> [--tail ID]... [--head ID]... [--repin]"));

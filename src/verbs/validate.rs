@@ -16,7 +16,7 @@ use std::path::Path;
 
 use serde_json::json;
 
-use crate::flags::Flags;
+use crate::flags::{Alias, Flags};
 use crate::graph::Graph;
 use crate::refusal::Refusal;
 use crate::vcs::{self, Backend, Finding, Oracle, Severity};
@@ -25,6 +25,14 @@ use crate::Reply;
 /// `since` names one revision; `merge` and the two universal switches are flags.
 const VALUED: &[&str] = &["since"];
 const SWITCHES: &[&str] = &["help", "json", "merge"];
+
+/// Short spellings for this verb's flags; help reads the same table.
+pub const SHORT: &[Alias] = &[
+    Alias::switch("-m", "merge"),
+    Alias::valued("-s", "since"),
+    Alias::switch("-h", "help"),
+    Alias::switch("-j", "json"),
+];
 
 /// A merge finding's message plus its evidence, one line each. Errors count as problems;
 /// warnings are review lines and leave the verdict at `valid`.
@@ -37,7 +45,7 @@ struct Report {
 
 /// Parse, ask the graph, optionally ask the oracle, then render one report and one verdict.
 pub fn run(args: &[String]) -> Result<Reply, Refusal> {
-    let flags = Flags::parse(args, VALUED, SWITCHES)?;
+    let flags = Flags::parse_with_aliases(args, VALUED, SWITCHES, SHORT)?;
     if flags.has("help") {
         return Ok(
             Reply::help("validate").line("usage: deccy validate [--merge | --since REV] [--json]")

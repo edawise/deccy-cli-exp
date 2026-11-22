@@ -14,7 +14,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::flags::Flags;
+use crate::flags::{Alias, Flags, COMMON};
 use crate::refusal::Refusal;
 use crate::store;
 use crate::vcs;
@@ -24,9 +24,12 @@ use crate::Reply;
 const VALUED: &[&str] = &[];
 const SWITCHES: &[&str] = &["help", "json"];
 
+/// Short spellings for this verb's flags; help reads the same table.
+pub const SHORT: &[Alias] = COMMON;
+
 /// Create the store at `path` (or here), then answer with the one VCS fact.
 pub fn run(args: &[String]) -> Result<Reply, Refusal> {
-    let flags = Flags::parse(args, VALUED, SWITCHES)?;
+    let flags = Flags::parse_with_aliases(args, VALUED, SWITCHES, SHORT)?;
     if flags.has("help") {
         return Ok(Reply::help("init").line("usage: deccy init [path]"));
     }

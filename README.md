@@ -135,6 +135,43 @@ These are the eleven verbs of §5. No verb writes to a VCS, and no verb needs on
 | `validate [--merge \| --since REV] [--json]` | every structural problem, all of them, then a summary; `--merge` adds §4, `--since REV` runs it against one revision | — (exit 1 if `problems > 0`; refusal at 1 for `--merge` with no VCS) |
 | `explain <path> [--json]` | the node owning a file, plus, with a VCS, the change that last touched it | no owner, or more than one |
 
+### Aliases and short flags
+
+Aliases are only recognised as the first word; everything else is unchanged. Canonical names are
+what help, JSON envelopes, refusals and replies print.
+
+| alias | verb | alias | verb |
+| --- | --- | --- | --- |
+| `ls` | `list` | `st` | `status` |
+| `check` | `validate` | `owner` | `explain` |
+| `prose` | `rationale` | `desc` | `describe` |
+| `n` | `new` | `c` | `claim` |
+| `d` | `describe` | `e` | `explain` |
+| `i` | `init` | `r` | `rationale` |
+| `v` | `validate` | | |
+
+`l` and `s` are deliberately absent: each would have to choose between two verbs. Prefixes are
+never guessed — `stat` and `val` are still unknown verbs.
+
+Short flags are declared aliases, not inferences. The three before a verb are `-h` → `--help`,
+`-j` → `--json` and `-V` → `--version`; after it every verb accepts `-h` and `-j`. The other short
+forms are:
+
+| verb | short flags |
+| --- | --- |
+| `new` | `-k` kind, `-d` decision, `-c` connector, `-t` type, `-T` title, `-p` claim, `-r` rationale, `-C` create |
+| `show` | `-r` rationale |
+| `describe` | `-T` title, `-t` type |
+| `rationale` | `-f` file, `-p` path |
+| `claim` | `-c` create, `-f` refresh, `-r` release |
+| `link` | `-T` tail, `-H` head, `-r` repin |
+| `validate` | `-m` merge, `-s` since |
+
+`-d` and `-c` on `new` are presets: they set the `kind` value, so `deccy n -d …`, `deccy n -c …`
+and `deccy n -k -d …` all mean what their long forms mean. In `new`, `--create` is `-C` because
+`-c` is the connector preset. Long forms stay canonical everywhere. There are no combined short
+flags (`-hj` is unknown), and a short flag a verb did not declare is refused by name.
+
 Three operational points matter. No verb writes to a VCS; `status` never exits 1 while `validate`
 does when it finds problems. `link --repin` and `claim --refresh` are how a human re-asserts a check
 or an artifact: the first writes the targets' current digests, the second re-snapshots one node's

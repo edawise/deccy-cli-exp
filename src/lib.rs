@@ -38,7 +38,7 @@ use std::io::{self, Write};
 
 use serde_json::{Map, Value};
 
-use crate::flags::Flags;
+use crate::flags::{Alias, Flags, COMMON};
 use crate::refusal::Refusal;
 
 /// One verb: the word that dispatches to it, and the function that answers.
@@ -117,6 +117,33 @@ const SUMMARIES: &[(&str, &str)] = &[
         "report every structural problem, then fail if any were found",
     ),
     ("explain", "find the node that owns a path"),
+];
+
+/// Dispatch-only aliases. The verb table above stays exactly §5's eleven names; an alias resolves
+/// to a canonical name before lookup, so help, JSON envelopes, refusals and replies all print the
+/// canonical verb. Only the first argv word is eligible — `deccy show ls` still means node `ls`.
+/// `l` and `s` are deliberately absent: each would have to pick between two verbs.
+const ALIASES: &[(&str, &str)] = &[
+    ("ls", "list"),
+    ("st", "status"),
+    ("check", "validate"),
+    ("owner", "explain"),
+    ("prose", "rationale"),
+    ("desc", "describe"),
+    ("n", "new"),
+    ("c", "claim"),
+    ("d", "describe"),
+    ("e", "explain"),
+    ("i", "init"),
+    ("r", "rationale"),
+    ("v", "validate"),
+];
+
+/// The short spellings of the three dispatch-layer words, accepted before the verb name.
+const GLOBAL_SHORT: &[Alias] = &[
+    Alias::switch("-h", "help"),
+    Alias::switch("-j", "json"),
+    Alias::switch("-V", "version"),
 ];
 
 /// What a verb produced: the human output (one fact per line, or one raw text or byte payload
@@ -327,7 +354,7 @@ fn global_json(argv: &[OsString]) -> bool {
         if argument == OsStr::new("--") {
             break;
         }
-        if argument == OsStr::new("--json") {
+        if argument == OsStr::new("--json") || argument == OsStr::new("-j") {
             json = true;
         }
     }
@@ -352,10 +379,22 @@ fn collect_args(argv: &[OsString]) -> Result<Vec<String>, Refusal> {
         if !literal {
             if argument == OsStr::new("--") {
                 literal = true;
-            } else if !verb_seen && argument == OsStr::new("--json") {
+            } else if !verb_seen
+                && (argument == OsStr::new("--json") || argument == OsStr::new("-j"))
+            {
                 consumed_json = true;
                 continue;
-            } else {
+            } else if !verb_seen {
+                // `-h` and `-V` are dispatch words when they precede a verb. After it they are
+                // left verbatim for that verb's own parser.
+                if let Some(alias) = GLOBAL_SHORT
+                    .iter()
+                    .find(|alias| OsStr::new(alias.short) == argument.as_os_str())
+                {
+                    arguments.push(format!("--{}", alias.name));
+                    verb_seen = true;
+                    continue;
+                }
                 verb_seen = true;
             }
         }
@@ -399,7 +438,12 @@ fn dispatch(argv: &[String]) -> Result<Reply, Refusal> {
 }
 
 fn lookup(word: &str) -> Result<&'static Verb, Refusal> {
-    VERBS.iter().find(|verb| verb.name == word).ok_or_else(|| {
+    let name = ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == word)
+        .map(|(_, canonical)| *canonical)
+        .unwrap_or(word);
+    VERBS.iter().find(|verb| verb.name == name).ok_or_else(|| {
         Refusal::new(format!("unknown verb {word:?}"))
             .with_evidence(verb_list_line())
             .with_evidence("write `deccy help` for the verb table")
@@ -425,11 +469,41 @@ fn summary(name: &str) -> &'static str {
         .unwrap_or("run this verb")
 }
 
+/// Every verb owns its short-flag table; help reads the same table the parser does, so the two
+/// can never disagree about what `-d` means.
+fn short_flags(name: &str) -> &'static [Alias] {
+    match name {
+        "init" => verbs::init::SHORT,
+        "new" => verbs::new::SHORT,
+        "show" => verbs::show::SHORT,
+        "list" => verbs::list::SHORT,
+        "describe" => verbs::describe::SHORT,
+        "rationale" => verbs::rationale::SHORT,
+        "claim" => verbs::claim::SHORT,
+        "link" => verbs::link::SHORT,
+        "status" => verbs::status::SHORT,
+        "validate" => verbs::validate::SHORT,
+        "explain" => verbs::explain::SHORT,
+        _ => COMMON,
+    }
+}
+
+fn alias_line() -> String {
+    format!(
+        "aliases: {}",
+        ALIASES
+            .iter()
+            .map(|(alias, canonical)| format!("{alias}={canonical}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
 /// `help [<verb>] [--json]`: the verb table, or one verb's own help. There is no topic slot a
 /// flag may fill — the one positional names a verb — so the shared parser reads `--json` as a
 /// switch wherever the caller wrote it, and `deccy --json help` is exactly `deccy help --json`.
 fn help_for(args: &[String]) -> Result<Reply, Refusal> {
-    let flags = Flags::parse(args, &[], &["help", "json"])?;
+    let flags = Flags::parse_with_aliases(args, &[], &["help", "json"], COMMON)?;
     let topic = match flags.positionals() {
         [] => None,
         [one] => Some(one),
@@ -450,16 +524,27 @@ fn help_for(args: &[String]) -> Result<Reply, Refusal> {
         None => Ok(help_reply()),
         Some(name) => {
             let verb = lookup(name)?;
-            Ok(Reply::help(verb.name)
+            let mut reply = Reply::help(verb.name)
                 .line(format!("deccy {} — {}", verb.name, summary(verb.name)))
-                .line(format!("usage: deccy {} [options]", verb.name)))
+                .line(format!("usage: deccy {} [options]", verb.name))
+                .line(format!(
+                    "short flags: {}",
+                    flags::spell(short_flags(verb.name))
+                ));
+            if name != verb.name {
+                reply = reply.line(format!("alias: {name} → {}", verb.name));
+            }
+            Ok(reply)
         }
     }
 }
 
 fn help_reply() -> Reply {
     VERBS.iter().fold(
-        Reply::help("help").line("usage: deccy <verb> [options]"),
+        Reply::help("help").line(format!(
+            "usage: deccy <verb> [options]   ({})",
+            alias_line()
+        )),
         |reply, verb| reply.line(format!("{:<10}{}", verb.name, summary(verb.name))),
     )
 }
@@ -671,6 +756,32 @@ mod tests {
                 "explain",
             ],
         );
+    }
+
+    #[test]
+    fn aliases_never_shadow_a_verb_or_a_dispatch_word() {
+        let mut aliases: Vec<&str> = Vec::new();
+        for (alias, canonical) in ALIASES {
+            assert!(
+                !aliases.contains(alias),
+                "alias {alias:?} is declared twice"
+            );
+            aliases.push(alias);
+            assert!(
+                VERBS.iter().any(|verb| verb.name == *canonical),
+                "{alias:?} names {canonical:?}, which is not a verb"
+            );
+            assert!(
+                !VERBS.iter().any(|verb| verb.name == *alias),
+                "{alias:?} would shadow a canonical verb"
+            );
+            for reserved in ["help", "--help", "--version"] {
+                assert_ne!(*alias, reserved, "{alias:?} would shadow {reserved:?}");
+            }
+        }
+        assert_eq!(lookup("ls").expect("ls").name, "list");
+        assert_eq!(lookup("v").expect("v").name, "validate");
+        assert!(lookup("l").is_err(), "ambiguous letters stay unaliased");
     }
 
     #[test]

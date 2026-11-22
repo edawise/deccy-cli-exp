@@ -14,7 +14,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::flags::Flags;
+use crate::flags::{Alias, Flags};
 use crate::ids;
 use crate::refusal::Refusal;
 use crate::store;
@@ -23,6 +23,14 @@ use crate::Reply;
 /// `describe` accepts two value flags and the two universal switches.
 const VALUED: &[&str] = &["title", "type"];
 const SWITCHES: &[&str] = &["help", "json"];
+
+/// Short spellings for this verb's flags; help reads the same table.
+pub const SHORT: &[Alias] = &[
+    Alias::valued("-T", "title"),
+    Alias::valued("-t", "type"),
+    Alias::switch("-h", "help"),
+    Alias::switch("-j", "json"),
+];
 
 /// One flag value must be a non-empty single line; the named flag is in every refusal.
 fn check_value(flag: &str, value: &str) -> Result<(), Refusal> {
@@ -41,7 +49,7 @@ fn check_value(flag: &str, value: &str) -> Result<(), Refusal> {
 
 /// Turn one argv into the facts this verb reports: the resolved id and the fields now on disk.
 pub fn run(args: &[String]) -> Result<Reply, Refusal> {
-    let flags = Flags::parse(args, VALUED, SWITCHES)?;
+    let flags = Flags::parse_with_aliases(args, VALUED, SWITCHES, SHORT)?;
     if flags.has("help") {
         return Ok(
             Reply::help("describe").line("usage: deccy describe <id> [--title T] [--type T]")
