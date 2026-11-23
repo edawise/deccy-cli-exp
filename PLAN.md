@@ -169,7 +169,8 @@ Graph first. No verb writes to a VCS, and no verb needs one to run.
 | `describe <id> [--title T] [--type T]` | rewrite the record's one-line metadata; claim hashes and prose untouched | no change asked for, or a field edit would blank it |
 | `rationale <id> [--file P] [--path P]` | replace the prose (file, stdin, or `$EDITOR`), or re-point the record; creates the file when the pointer is `null` | the new path is outside `rationale/` or not normalised |
 | `claim <id> [<path>…] [--create] [--refresh] [--release <path>…]` | snapshot or drop ownership; `--create` makes an absent path first (parents must exist) | takeover by another node; an absent path without `--create`; a symlink; a directory |
-| `link <connector> [--tail ID]… [--head ID]… [--repin]` | replace an end, or re-pin existing ends at current digests | not a connector; self-pin; a cycle the new ends would close; a dangling id |
+| `link <connector> [--tail ID]… [--head ID]… [--clear END]… [--repin]` | replace an end, write an empty end with `--clear tail\|head`, or re-pin existing ends at current digests | not a connector; self-pin; a cycle the new ends would close; a dangling id; an invalid `--clear` value; `--clear` with `--repin`; `--clear <end>` with `--tail`/`--head` naming that same end |
+| `remove <id>` | delete one node's record and the prose it points at, if any | a connector still names it; a sibling record is unreadable; another readable node points at the same rationale |
 | `status [--json]` | counts, stale connectors with `expects … has …`, drift with `expected … has …`, collisions, orphans, nodes with no rationale, and — if a VCS is present — what differs from the current revision | — (exit 0; it is a report) |
 | `validate [--merge\|--since REV] [--json]` | every structural problem, all of them, then a summary; `--merge` adds the merge check of §4, `--since REV` runs it against one revision | — (exit 1 if `problems > 0`; a refusal, exit 1, if `--merge` is asked with no VCS) |
 | `explain <path>` | the node that owns a file, plus (with a VCS) the change that last touched it | no owner, or more than one |
@@ -248,7 +249,7 @@ The oracle is asked exactly four questions:
 | `graph.rs` | load every node, digest, claim owners, stale, unpinned, dangling, drift, cycles, problems |
 | `vcs.rs` | detect `jj`/`git`; the four questions of §6; the merge table of §4; nothing else |
 | `lib.rs` / `main.rs` | verb table, `--json` envelope, exit codes, help |
-| `verbs/*.rs` | the eleven verbs |
+| `verbs/*.rs` | the twelve verbs |
 
 Order, each step ending in a green gate:
 

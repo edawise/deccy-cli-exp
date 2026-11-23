@@ -65,8 +65,11 @@ when empty. An unknown or missing field is a refusal, never silently ignored.
   Ownership plus a snapshot of what the node owns; the file must exist, and `--create` is the
   explicit way to make an empty one.
 - `head` / `tail` — one `{"at": …, "id": …}` pin per line, sorted by id, absent on decisions and
-  possibly empty on a connector: `new` writes a skeleton connector with no ends, and `link` fills
-  them one end at a time. Both ends are AND-sets.
+  possibly empty on a connector: `new` writes a skeleton connector with no ends, `link` fills them
+  one end at a time, and `link --clear tail` / `link --clear head` are repeatable writes that empty
+  the named end. `link --clear` refuses a value other than `tail`/`head`, `--clear` with `--repin`,
+  and `--clear <end>` with `--tail`/`--head` naming that same end; repeating the same `--clear` is
+  deduplicated, not refused. Both ends are AND-sets.
 
 Nothing records `supersedes` or `note`: those restated history the VCS can already answer.
 
@@ -119,7 +122,7 @@ guessing from mtimes.
 
 ## Verbs
 
-These are the eleven verbs of §5. No verb writes to a VCS, and no verb needs one to run.
+These are the twelve verbs of §5. No verb writes to a VCS, and no verb needs one to run.
 
 | verb | does | refuses when |
 | --- | --- | --- |
@@ -130,7 +133,8 @@ These are the eleven verbs of §5. No verb writes to a VCS, and no verb needs on
 | `describe <id> [--title T] [--type T]` | rewrite `title` or `type`; claim hashes and prose untouched | no change asked for, or an edit that would blank a field |
 | `rationale <id> [--file P\|-] [--path P]` | replace the prose from file, stdin or `$EDITOR`, or re-point the record | the new path is outside `rationale/` or not normalised |
 | `claim <id> [<path>]... [--create] [--refresh] [--release <path>]...` | snapshot or drop ownership; `--create` makes an absent path first, parents must exist | takeover by another node; absent path without `--create`; a symlink; a directory |
-| `link <connector> [--tail ID]... [--head ID]... [--repin]` | replace an end, or re-pin existing ends at current digests | not a connector; self-pin; a cycle the new ends would close; a dangling id |
+| `link <connector> [--tail ID]... [--head ID]... [--clear END]... [--repin]` | replace an end, write an empty end with repeatable `--clear tail`/`--clear head`, or re-pin existing ends at current digests | not a connector; self-pin; a cycle the new ends would close; a dangling id; an invalid `--clear` value; `--clear` with `--repin`; `--clear <end>` with `--tail`/`--head` naming that same end |
+| `remove <id>` | delete one node's record and the prose it points at, if any | a connector still names it; a sibling record is unreadable; another readable node points at the same rationale |
 | `status [--json]` | counts, stale ends as `expects … has …`, drift as `expected … has …`, collisions, orphans, nodes with no rationale, and any difference from the current revision | — (exit 0; it is a report) |
 | `validate [--merge \| --since REV] [--json]` | every structural problem, all of them, then a summary; `--merge` adds §4, `--since REV` runs it against one revision | — (exit 1 if `problems > 0`; refusal at 1 for `--merge` with no VCS) |
 | `explain <path> [--json]` | the node owning a file, plus, with a VCS, the change that last touched it | no owner, or more than one |
@@ -148,7 +152,7 @@ what help, JSON envelopes, refusals and replies print.
 | `n` | `new` | `c` | `claim` |
 | `d` | `describe` | `e` | `explain` |
 | `i` | `init` | `r` | `rationale` |
-| `v` | `validate` | | |
+| `v` | `validate` | `rm` | `remove` |
 
 `l` and `s` are deliberately absent: each would have to choose between two verbs. Prefixes are
 never guessed — `stat` and `val` are still unknown verbs.
@@ -165,6 +169,7 @@ forms are:
 | `rationale` | `-f` file, `-p` path |
 | `claim` | `-c` create, `-f` refresh, `-r` release |
 | `link` | `-T` tail, `-H` head, `-r` repin |
+| `remove` | `-h` help, `-j` json only |
 | `validate` | `-m` merge, `-s` since |
 
 `-d` and `-c` on `new` are presets: they set the `kind` value, so `deccy n -d …`, `deccy n -c …`
@@ -202,6 +207,7 @@ like bad JSON; `show` still prints the bytes on disk. With no VCS, `status` prin
 ## Losses
 
 - No VCS writes means no `log`, `diff`, `land` or `hooks` verbs. `jj` and `git` own those.
+- No undo. Removal deletes up to two files, the record and its prose; recovery, if any, is from the VCS's retained bytes — normally the committed files.
 - No custody: nothing proves a *change* stayed inside the paths its node owns. Drift checks the
   other direction only, that the artifact still matches the record.
 - No attribution act: `claim --refresh` re-snapshots hashes; nothing says "this edit belongs to
@@ -242,7 +248,8 @@ Run this in an empty directory. Ids below are from one real run, clipped after e
 10. `deccy describe <second id> --title "Prose stays in its own file"` rewrites one line and prints the new facts.
 11. `deccy claim <first id> notes/session.md` re-snapshots one path; after editing that file, `deccy claim <first id> --refresh` re-snapshots all the node's claims.
 12. `deccy link <connector> --repin` rewrites stale pins at the targets' current digests.
-13. With a VCS present (`git init` and two commits in this throwaway directory; `deccy` writes neither), `deccy validate --merge` checks the graph against history. It is silent when it finds nothing.
+13. `deccy new --kind decision --type text --title "Scratch decision"` prints a fourth id; `deccy remove <scratch id>` prints its `id`, `title` and `prose none`, and deletes its record.
+14. With a VCS present (`git init` and two commits in this throwaway directory; `deccy` writes neither), `deccy validate --merge` checks the graph against history. It is silent when it finds nothing.
 
 Representative output from that run, with ids and hashes clipped:
 
@@ -311,6 +318,12 @@ id nxvtxptz…
 claim notes/session.md 5bc578e2…
 $ deccy link srmtuwvw… --repin
 id srmtuwvw…
+$ deccy new --kind decision --type text --title "Scratch decision"
+rmmnxpyr…
+$ deccy remove rmmnxpyr…
+id rmmnxpyr…
+title Scratch decision
+prose none
 $ deccy validate --merge
 ```
 
