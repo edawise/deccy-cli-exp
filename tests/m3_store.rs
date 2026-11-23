@@ -165,7 +165,7 @@ fn node(id: &str, pointer: Option<&str>, rationale: Option<&[u8]>) -> Node {
     }
 }
 
-const FORMAT_BYTES: &str = "deccy-git 1\n";
+const FORMAT_BYTES: &str = "deccy-cli-exp 1\n";
 
 #[test]
 fn init_creates_exactly_the_three_directories_and_the_format_file() {

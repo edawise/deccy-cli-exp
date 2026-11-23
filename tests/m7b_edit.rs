@@ -1527,7 +1527,7 @@ fn claim_refresh_refuses_a_store_claim_already_in_the_record() {
     must_init(&dir);
     let id = "kkkkkkkkwwwwwwwwwwwwwwwwwwwwwwww";
     let value = json!({
-        "claims": { ".deccy/format": blob_hash(b"deccy-git 1\n") },
+        "claims": { ".deccy/format": blob_hash(b"deccy-cli-exp 1\n") },
         "id": id,
         "kind": "decision",
         "rationale": Value::Null,
@@ -1561,7 +1561,7 @@ fn claim_refuses_every_other_spelling_of_a_store_path() {
     must_init(&dir);
     let id = "kkkkkkkkwwwwwwwwwwwwwwwwwwwwwwww";
     let value = json!({
-        "claims": { ".deccy/format": blob_hash(b"deccy-git 1\n") },
+        "claims": { ".deccy/format": blob_hash(b"deccy-cli-exp 1\n") },
         "id": id,
         "kind": "decision",
         "rationale": Value::Null,

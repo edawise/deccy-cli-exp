@@ -18,7 +18,7 @@ use assert_cmd::Command;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-const FORMAT_LINE: &[u8] = b"deccy-git 1\n";
+const FORMAT_LINE: &[u8] = b"deccy-cli-exp 1\n";
 const EMPTY_BLOB_HASH: &str = "b6aa9f3c176c3240c3f6eba3f3880e00d157e0d0c4388b7685e06faaccbfa630";
 
 // ---------------------------------------------------------------- helpers: process boundary

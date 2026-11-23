@@ -36,7 +36,7 @@ pub const RATIONALE: &str = "rationale";
 /// The format marker, written once by `init`.
 pub const FORMAT: &str = "format";
 /// The exact bytes of the format marker — one line, with a trailing newline.
-pub const FORMAT_LINE: &str = "deccy-git 1\n";
+pub const FORMAT_LINE: &str = "deccy-cli-exp 1\n";
 
 /// One node: its record and the bytes its rationale pointer names, if it has one.
 /// `None` means "no pointer"; a pointer to an empty file reads as `Some(Vec::new())`.
@@ -890,7 +890,7 @@ mod tests {
             fs::read(deccy_dir(root).join(FORMAT)).expect("read format"),
             FORMAT_LINE.as_bytes().to_vec()
         );
-        assert_eq!(FORMAT_LINE, "deccy-git 1\n");
+        assert_eq!(FORMAT_LINE, "deccy-cli-exp 1\n");
         assert_eq!(names(root), vec![DIR.to_string()]);
         assert_eq!(
             names(&deccy_dir(root)),

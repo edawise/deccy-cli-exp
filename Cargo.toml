@@ -1,9 +1,9 @@
 [package]
-name = "deccy-git"
+name = "deccy-cli-exp"
 version = "0.0.0-dev"
 edition = "2021"
 description = "The decision graph as plain files, with history read and never written."
-repository = "https://github.com/edawise/deccy-git"
+repository = "https://github.com/edawise/deccy-cli-exp"
 license = "MIT OR Apache-2.0"
 keywords = ["jj", "decision-graph", "vcs", "cli", "agents"]
 categories = ["command-line-utilities", "development-tools"]

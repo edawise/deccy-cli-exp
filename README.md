@@ -1,4 +1,4 @@
-# deccy-git
+# deccy-cli-exp
 
 `deccy` keeps a decision graph as a directory of small files. It never authors a commit, branch,
 snapshot or change: no `jj new`, no `git add`, no history written by the tool. If a VCS is present,
@@ -11,7 +11,7 @@ tell you, how two histories combined, is read from the tool that already knows.
 ## Layout
 
 ```text
-.deccy/format                     deccy-git 1
+.deccy/format                     deccy-cli-exp 1
 .deccy/nodes/<id>.json            the record
 .deccy/rationale/<id><ext>        whatever the record's rationale points at
 ```

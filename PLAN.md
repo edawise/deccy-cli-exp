@@ -1,4 +1,4 @@
-# deccy-git: the decision graph as plain files, with history read and never written
+# deccy-cli-exp: the decision graph as plain files, with history read and never written
 
 `deccy` keeps its integrity properties — pins, staleness, drift, ownership, cycles — and owns no
 version control. The store is a directory of small files, and `deccy` never authors a commit, a
@@ -38,7 +38,7 @@ lose a node.
 ## 2. Layout
 
 ```text
-.deccy/format                     deccy-git 1
+.deccy/format                     deccy-cli-exp 1
 .deccy/nodes/<id>.json            the record
 .deccy/rationale/<id><ext>        whatever the record's rationale points at
 ```
