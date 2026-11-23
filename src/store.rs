@@ -449,6 +449,58 @@ pub fn write_node(root: &Path, node: &Node) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// What a removal left behind: the id, the title it had, and the rationale pointer it held.
+pub struct Removed {
+    pub id: String,
+    pub title: String,
+    pub rationale: Option<String>,
+}
+
+/// Remove one file, tolerating its absence, and flush the directory that held it.
+fn remove_file_and_sync(path: &Path) -> Result<(), Refusal> {
+    match fs::remove_file(path) {
+        Ok(()) => sync_parent(path)
+            .map_err(|error| io_refusal("sync the directory holding", path, &error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_refusal("remove", path, &error)),
+    }
+}
+
+/// Delete one node's record, then the rationale file it points at. Never consults claims.
+///
+/// The id is checked before any path is built. The record is read as bytes and parsed strictly,
+/// but its prose is never read, so a node whose prose file is already gone can still be removed.
+/// The record goes first: the only reachable partial state is an unreferenced prose file. A
+/// missing file is already the state we want; no other node or claimed file is consulted.
+pub fn remove_node(root: &Path, id: &str) -> Result<Removed, Refusal> {
+    check_id(id)?;
+
+    let path = node_path(root, id);
+    let bytes = read_regular(&path)?;
+    let value = canonical::parse(&bytes)
+        .map_err(|error| error.with_evidence(format!("record: {}", path.display())))?;
+    let record = Record::from_value(&value)
+        .map_err(|error| error.with_evidence(format!("record: {}", path.display())))?;
+    if record.id != id {
+        return Err(
+            Refusal::new(format!("node file {id} holds a record for {}", record.id))
+                .with_evidence(format!("file: {}", path.display()))
+                .with_evidence("refusing to delete a record under another id's name"),
+        );
+    }
+
+    remove_file_and_sync(&path)?;
+    if let Some(pointer) = record.rationale.as_deref() {
+        remove_file_and_sync(&deccy_dir(root).join(pointer))?;
+    }
+
+    Ok(Removed {
+        id: record.id,
+        title: record.title,
+        rationale: record.rationale,
+    })
+}
+
 /// Refuse a file in `nodes/` whose name is not exactly `<valid id>.json`, naming the file.
 fn stray_node_file(name: &str, directory: &Path) -> Refusal {
     Refusal::new(format!("stray file {name:?} in {}", directory.display()))
@@ -794,5 +846,270 @@ mod tests {
         let error = refusal(read_node(root, ID));
         assert!(format!("{error}").contains("symlink"), "{error}");
         assert!(format!("{error}").contains(&pointer), "{error}");
+    }
+
+    #[test]
+    fn remove_node_deletes_record_and_prose_and_reports_what_it_removed() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let pointer = format!("rationale/{ID}.tla");
+        let written = node(ID, Some(&pointer), Some(b"prose to delete"));
+        write_node(root, &written).expect("write");
+        let prose_path = deccy_dir(root).join(&pointer);
+        assert!(node_path(root, ID).is_file());
+        assert!(prose_path.is_file());
+        assert_eq!(ids(root).expect("ids before"), vec![ID.to_string()]);
+
+        let removed = remove_node(root, ID).expect("remove");
+        assert_eq!(removed.id, ID);
+        assert_eq!(removed.title, written.record.title);
+        assert_eq!(removed.rationale, Some(pointer.clone()));
+
+        assert!(!node_path(root, ID).exists(), "the record must be gone");
+        assert!(!prose_path.exists(), "the prose must be gone");
+        assert!(ids(root).expect("ids after").is_empty());
+        let error = refusal(read_record_bytes(root, ID));
+        assert!(
+            format!("{error}").contains(&node_path(root, ID).display().to_string()),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn remove_node_leaves_a_sibling_nodes_record_and_prose_bytes_unchanged() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let sibling = "zvynlyossromryrnolqmnryrsowlmpuz";
+        let pointer = format!("rationale/{ID}.md");
+        let sibling_pointer = format!("rationale/{sibling}.md");
+        write_node(root, &node(ID, Some(&pointer), Some(b"victim prose"))).expect("write victim");
+        write_node(
+            root,
+            &node(sibling, Some(&sibling_pointer), Some(b"sibling prose")),
+        )
+        .expect("write sibling");
+
+        let sibling_record_path = node_path(root, sibling);
+        let sibling_prose_path = deccy_dir(root).join(&sibling_pointer);
+        let record_before = fs::read(&sibling_record_path).expect("sibling record before");
+        let prose_before = fs::read(&sibling_prose_path).expect("sibling prose before");
+        assert_ne!(
+            record_before,
+            fs::read(node_path(root, ID)).expect("victim record")
+        );
+
+        remove_node(root, ID).expect("remove");
+
+        assert_eq!(
+            fs::read(&sibling_record_path).expect("sibling record after"),
+            record_before
+        );
+        assert_eq!(
+            fs::read(&sibling_prose_path).expect("sibling prose after"),
+            prose_before
+        );
+        assert_eq!(ids(root).expect("ids"), vec![sibling.to_string()]);
+    }
+
+    #[test]
+    fn remove_node_without_a_rationale_returns_none_and_leaves_rationale_empty() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let written = node(ID, None, None);
+        write_node(root, &written).expect("write");
+        assert!(names(&rationale_dir(root)).is_empty());
+
+        let removed = remove_node(root, ID).expect("remove");
+        assert_eq!(removed.id, ID);
+        assert_eq!(removed.title, written.record.title);
+        assert_eq!(removed.rationale, None);
+
+        assert!(!node_path(root, ID).exists());
+        assert!(
+            names(&rationale_dir(root)).is_empty(),
+            "rationale/ must stay empty"
+        );
+    }
+
+    #[test]
+    fn remove_node_succeeds_when_its_prose_file_is_already_missing() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let pointer = format!("rationale/{ID}.md");
+        let written = node(ID, Some(&pointer), Some(b"already deleted"));
+        write_node(root, &written).expect("write");
+        let prose_path = deccy_dir(root).join(&pointer);
+        fs::remove_file(&prose_path).expect("delete prose first");
+        assert!(!prose_path.exists());
+        let _ = refusal(read_node(root, ID));
+
+        let removed = remove_node(root, ID).expect("remove");
+        assert_eq!(removed.id, ID);
+        assert_eq!(removed.title, written.record.title);
+        assert_eq!(removed.rationale, Some(pointer));
+        assert!(!node_path(root, ID).exists());
+        assert!(ids(root).expect("ids").is_empty());
+    }
+
+    #[test]
+    fn remove_node_refuses_an_invalid_id_without_changing_the_listing() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let sibling = "zvynlyossromryrnolqmnryrsowlmpuz";
+        let pointer = format!("rationale/{sibling}.md");
+        write_node(root, &node(sibling, Some(&pointer), Some(b"keep"))).expect("write");
+        let before = (
+            names(root),
+            names(&deccy_dir(root)),
+            names(&nodes_dir(root)),
+            names(&rationale_dir(root)),
+        );
+
+        let error = refusal(remove_node(root, "not-an-id"));
+        assert!(error.reason.contains("not-an-id"), "{error}");
+        assert!(error.reason.contains("not a node id"), "{error}");
+
+        assert_eq!(
+            (
+                names(root),
+                names(&deccy_dir(root)),
+                names(&nodes_dir(root)),
+                names(&rationale_dir(root)),
+            ),
+            before,
+            "the refused removal changed the listing"
+        );
+    }
+
+    #[test]
+    fn remove_node_refuses_a_broken_record_naming_it_and_leaves_the_bytes() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let path = node_path(root, ID);
+        let broken = b"{not json";
+        fs::write(&path, broken).expect("write broken record");
+
+        let error = refusal(remove_node(root, ID));
+        let text = format!("{}\n{}", error.reason, error.evidence.join("\n"));
+        assert!(
+            text.contains(&format!("record: {}", path.display())),
+            "the parse refusal must name the record path: {error}"
+        );
+        assert!(text.contains(&path.display().to_string()), "{error}");
+
+        assert_eq!(
+            fs::read(&path).expect("broken record still there"),
+            broken.to_vec()
+        );
+        assert_eq!(names(&nodes_dir(root)), vec![format!("{ID}.json")]);
+    }
+
+    #[test]
+    fn remove_node_refuses_a_json_non_record_naming_it_and_leaves_the_bytes() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let path = node_path(root, ID);
+        let broken = br#"{"hello":"world"}"#;
+        fs::write(&path, broken).expect("write non-record JSON");
+
+        let error = refusal(remove_node(root, ID));
+        let text = format!("{}\n{}", error.reason, error.evidence.join("\n"));
+        assert!(
+            text.contains(&format!("record: {}", path.display())),
+            "a strict-JSON non-record must still name the record path: {error}"
+        );
+        assert_eq!(
+            fs::read(&path).expect("non-record JSON still there"),
+            broken.to_vec()
+        );
+        assert_eq!(names(&nodes_dir(root)), vec![format!("{ID}.json")]);
+    }
+
+    #[test]
+    fn remove_node_refuses_a_record_under_another_ids_name_and_leaves_it() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let other = "zvynlyossromryrnolqmnryrsowlmpuz";
+        let path = node_path(root, ID);
+        let foreign = node(other, None, None).record.pretty().expect("pretty");
+        fs::write(&path, foreign.as_bytes()).expect("write foreign record");
+
+        let error = refusal(remove_node(root, ID));
+        assert_eq!(
+            error.reason,
+            format!("node file {ID} holds a record for {other}")
+        );
+        let text = format!("{}\n{}", error.reason, error.evidence.join("\n"));
+        assert!(
+            text.contains(&format!("file: {}", path.display())),
+            "{error}"
+        );
+        assert!(
+            text.contains("refusing to delete a record under another id's name"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(&path).expect("foreign record still there"),
+            foreign.as_bytes().to_vec()
+        );
+    }
+
+    #[test]
+    fn remove_node_leaves_a_claimed_file_byte_identical() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let claims = root.join("notes");
+        fs::create_dir(&claims).expect("notes dir");
+        let claimed = claims.join("a.md");
+        let bytes = b"claimed bytes\nwith a second line";
+        fs::write(&claimed, bytes).expect("claimed file");
+
+        let pointer = format!("rationale/{ID}.md");
+        write_node(root, &node(ID, Some(&pointer), Some(b"prose"))).expect("write");
+
+        remove_node(root, ID).expect("remove");
+
+        assert!(claimed.is_file());
+        assert_eq!(
+            fs::read(&claimed).expect("claimed file after"),
+            bytes.to_vec()
+        );
+    }
+
+    #[test]
+    fn remove_node_leaves_no_temp_file_in_nodes_after_success() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let pointer = format!("rationale/{ID}.md");
+        write_node(root, &node(ID, Some(&pointer), Some(b"prose"))).expect("write");
+        assert!(!has_temp(&nodes_dir(root)));
+
+        remove_node(root, ID).expect("remove");
+
+        assert!(
+            !has_temp(&nodes_dir(root)),
+            "removal left a .tmp- file in nodes/"
+        );
+        assert_eq!(names(&nodes_dir(root)), Vec::<String>::new());
     }
 }
