@@ -1,15 +1,23 @@
-//! `deccy remove <id>`: delete one node's record and the prose it points at.
+//! `deccy remove <id>`: delete one node's record, its prose and every file the node claims.
 //!
 //! Removal is destructive, so every reason to refuse is decided before the first byte is
 //! deleted. The id is resolved against the ids on disk, the record is read strictly and checked
 //! against its file name, and the graph is loaded: an unreadable record could hide a reference,
 //! a connector may still name this node at either end, and another readable node may share its
-//! rationale pointer. Only when all three checks pass does the store delete the record first and
-//! the prose second, leaving at worst an unreferenced prose file.
+//! rationale pointer. Those are the only refusals this verb decides, in that order. Only when
+//! all three checks pass does the store remove the node.
 //!
-//! Claims are never consulted: a claimed file belongs to the repository, not to the node, and
-//! survives the removal byte-for-byte. The reply reports what the record said just before it was
-//! deleted, so a human can see exactly which title and pointer went away.
+//! The store pre-flights every claim path and deletes the claims first, then the prose and
+//! finally the record. Claim-path refusals therefore come from `store::remove_node` and happen
+//! after this verb's three checks: a connector still names the node, an unreadable sibling
+//! record could hide a reference, or another readable node points at the same rationale. The
+//! record stays until the end so an interrupted removal can be retried with the same command.
+//!
+//! The documented way to keep an artifact is to release the claim first:
+//! `deccy claim <id> --release <path>` before removing. There is no flag to keep claims and no
+//! `--force`. Removal deletes by path with no hash check, so a claim whose file has drifted since
+//! it was recorded is deleted too. The reply reports what the record said just before it was
+//! deleted, plus one `deleted <path>` line per path this run actually unlinked.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -66,18 +74,25 @@ pub fn run(args: &[String]) -> Result<Reply, Refusal> {
         Some(pointer) => format!("prose {pointer}"),
         None => "prose none".to_string(),
     };
-    let rationale = match removed.rationale {
-        Some(ref pointer) => Value::String(pointer.clone()),
+    let rationale = match removed.rationale.as_deref() {
+        Some(pointer) => Value::String(pointer.to_string()),
         None => Value::Null,
     };
+    let deleted = Value::Array(removed.deleted.iter().cloned().map(Value::String).collect());
 
-    Ok(Reply::new("remove")
+    let mut reply = Reply::new("remove")
         .line(format!("id {}", removed.id))
         .line(format!("title {}", removed.title))
-        .line(prose)
-        .fact("id", Value::String(removed.id.clone()))
-        .fact("title", Value::String(removed.title.clone()))
-        .fact("rationale", rationale))
+        .line(prose);
+    for path in &removed.deleted {
+        reply = reply.line(format!("deleted {path}"));
+    }
+
+    Ok(reply
+        .fact("id", Value::String(removed.id))
+        .fact("title", Value::String(removed.title))
+        .fact("rationale", rationale)
+        .fact("deleted", deleted))
 }
 
 /// Resolve, read, check the graph and remove. This is the whole destructive path, kept separate

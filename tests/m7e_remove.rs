@@ -412,32 +412,67 @@ fn remove_with_prose_and_a_claim_deletes_both_files_and_leaves_the_sibling_alone
             "note.md",
         ],
     );
-    let sibling = new_decision(&dir, "Sibling");
-    let pointer = pointer(&dir, &id).expect("the decision has a pointer");
+    let deleted = claimed_paths(&dir, &id);
+    assert_eq!(deleted, vec!["src/owned.rs".to_string()]);
+
+    fs::create_dir(dir.path().join("sibling")).expect("sibling claim parent");
+    let sibling_claimed = b"sibling content\n".to_vec();
+    fs::write(dir.path().join("sibling/owned.txt"), &sibling_claimed).expect("sibling claim");
+    fs::write(dir.path().join("sibling-note.md"), b"Sibling prose.\n").expect("sibling prose");
+    let sibling = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Sibling",
+            "--claim",
+            "sibling/owned.txt",
+            "--rationale",
+            "sibling-note.md",
+        ],
+    );
+    let sibling_pointer = pointer(&dir, &sibling).expect("the sibling has a pointer");
+    let removed_pointer = pointer(&dir, &id).expect("the decision has a pointer");
     let sibling_before = record_bytes(&dir, &sibling);
+    let sibling_prose_before =
+        fs::read(store_dir(&dir).join(&sibling_pointer)).expect("sibling prose");
 
     let output = run(&dir, &["remove", &id]);
-    let text = human_success(&output);
     assert_eq!(
-        text,
-        format!("id {id}\ntitle Documented decision\nprose {pointer}\n"),
-        "exactly the three fact lines"
+        human_success(&output),
+        claim_reply(&id, "Documented decision", Some(&removed_pointer), &deleted),
+        "the three facts are followed by one deleted line per removed claim"
     );
 
     assert!(!node_path(&dir, &id).exists(), "the record is gone");
     assert!(
-        !store_dir(&dir).join(&pointer).exists(),
+        !store_dir(&dir).join(&removed_pointer).exists(),
         "the prose the record pointed at is gone"
     );
-    assert_eq!(
-        fs::read(dir.path().join("src/owned.rs")).expect("claimed file"),
-        claimed,
-        "a claim is not deleted with its node"
-    );
+    for path in &deleted {
+        assert!(
+            !dir.path().join(path).exists(),
+            "the claimed file {path} is deleted with its node"
+        );
+    }
     assert_eq!(
         record_bytes(&dir, &sibling),
         sibling_before,
         "the sibling record is byte-identical"
+    );
+    assert_eq!(
+        fs::read(store_dir(&dir).join(&sibling_pointer)).expect("sibling prose"),
+        sibling_prose_before,
+        "the sibling prose is byte-identical"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("sibling/owned.txt")).expect("sibling claim"),
+        sibling_claimed,
+        "the sibling's claimed file is byte-identical"
     );
 
     let shown = run(&dir, &["show", &id]);
@@ -536,12 +571,17 @@ fn remove_json_reports_the_id_title_and_rationale_or_null() {
     keys.sort();
     assert_eq!(
         keys,
-        ["id", "ok", "rationale", "title", "verb"],
+        ["deleted", "id", "ok", "rationale", "title", "verb"],
         "the success fact set: {envelope}"
     );
     assert_eq!(envelope["id"].as_str(), Some(with_prose.as_str()));
     assert_eq!(envelope["title"].as_str(), Some("With prose"));
     assert_eq!(envelope["rationale"].as_str(), Some(pointer.as_str()));
+    assert_eq!(
+        envelope["deleted"],
+        json!([]),
+        "nothing was unlinked: {envelope}"
+    );
 
     let output = run(&dir, &["--json", "remove", &without_prose]);
     let envelope = json_success(&output, "remove");
@@ -550,6 +590,11 @@ fn remove_json_reports_the_id_title_and_rationale_or_null() {
     assert!(
         envelope["rationale"].is_null(),
         "no prose is JSON null: {envelope}"
+    );
+    assert_eq!(
+        envelope["deleted"],
+        json!([]),
+        "a claimless node unlinks nothing: {envelope}"
     );
 }
 
@@ -1497,4 +1542,495 @@ fn clear_together_with_repin_is_refused_for_each_end_without_writing() {
             "exact evidence: {stderr:?}"
         );
     }
+}
+
+// ================================================================ stage 5b: claims in the reply
+
+/// The paths actually recorded on a node, sorted here so no test pins the record's key order or
+/// the order files happened to be created in.
+fn claimed_paths(dir: &TempDir, id: &str) -> Vec<String> {
+    let mut paths: Vec<String> = record(dir, id)["claims"]
+        .as_object()
+        .expect("claims is an object")
+        .keys()
+        .cloned()
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// The three facts, then exactly one `deleted` line per path this run unlinked.
+fn claim_reply(id: &str, title: &str, pointer: Option<&str>, deleted: &[String]) -> String {
+    let mut text = format!(
+        "id {id}\ntitle {title}\nprose {}\n",
+        pointer.unwrap_or("none")
+    );
+    for path in deleted {
+        text.push_str(&format!("deleted {path}\n"));
+    }
+    text
+}
+
+/// Hand-write a claim key the `claim` verb itself would refuse. The record format accepts any
+/// one-line key; removal has to inspect the path before it decides what may be unlinked.
+fn overwrite_claims(dir: &TempDir, id: &str, key: &str) {
+    let mut value = record(dir, id);
+    let mut claims = serde_json::Map::new();
+    claims.insert(key.to_string(), json!("a".repeat(64)));
+    value["claims"] = Value::Object(claims);
+    fs::write(
+        node_path(dir, id),
+        serde_json::to_vec_pretty(&value).expect("encode fixture"),
+    )
+    .expect("write the hand-written claim");
+}
+
+#[test]
+fn remove_two_claims_reports_one_sorted_deleted_line_each_in_human_and_json() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+    fs::create_dir(dir.path().join("src")).expect("create claim parent");
+    fs::create_dir(dir.path().join("json")).expect("create claim parent");
+    // Written in reverse sort order: only a sorted report can be correct.
+    for (path, bytes) in [
+        ("src/zeta.rs", &b"zeta\n"[..]),
+        ("src/alpha.rs", &b"alpha\n"[..]),
+        ("json/zeta.rs", &b"json zeta\n"[..]),
+        ("json/alpha.rs", &b"json alpha\n"[..]),
+    ] {
+        fs::write(dir.path().join(path), bytes).expect("claim source");
+    }
+
+    let human = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Two human claims",
+            "--claim",
+            "src/zeta.rs",
+            "--claim",
+            "src/alpha.rs",
+        ],
+    );
+    let expected = claimed_paths(&dir, &human);
+    assert_eq!(expected.len(), 2, "both paths are recorded: {expected:?}");
+    assert_eq!(
+        human_success(&run(&dir, &["remove", &human])),
+        claim_reply(&human, "Two human claims", None, &expected),
+        "one deleted line per file, after the three facts: {expected:?}"
+    );
+    for path in &expected {
+        assert!(!dir.path().join(path).exists(), "{path} was unlinked");
+    }
+
+    let json_id = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Two JSON claims",
+            "--claim",
+            "json/zeta.rs",
+            "--claim",
+            "json/alpha.rs",
+        ],
+    );
+    let expected_json = claimed_paths(&dir, &json_id);
+    assert_eq!(
+        expected_json.len(),
+        2,
+        "both paths are recorded: {expected_json:?}"
+    );
+    let output = run(&dir, &["--json", "remove", &json_id]);
+    let envelope = json_success(&output, "remove");
+    assert_eq!(
+        envelope["deleted"],
+        json!(expected_json),
+        "the JSON array is the same sorted set: {envelope}"
+    );
+    assert_eq!(envelope["id"].as_str(), Some(json_id.as_str()));
+    for path in &expected_json {
+        assert!(
+            !dir.path().join(path).exists(),
+            "{path} was unlinked in the JSON run"
+        );
+    }
+}
+
+#[test]
+fn remove_without_a_live_claim_prints_no_deleted_line_and_an_empty_json_array() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+
+    let bare = new_decision(&dir, "No claims");
+    assert_eq!(record(&dir, &bare)["claims"], json!({}));
+    assert_eq!(
+        human_success(&run(&dir, &["remove", &bare])),
+        claim_reply(&bare, "No claims", None, &[]),
+        "no claims means no deleted lines"
+    );
+
+    let bare_json = new_decision(&dir, "No claims JSON");
+    let envelope = json_success(&run(&dir, &["--json", "remove", &bare_json]), "remove");
+    assert_eq!(
+        envelope["deleted"],
+        json!([]),
+        "the deleted array is always present: {envelope}"
+    );
+
+    fs::create_dir(dir.path().join("src")).expect("create claim parent");
+    let absent_human = "src/absent-human.rs";
+    let absent_json = "src/absent-json.rs";
+    for path in [absent_human, absent_json] {
+        fs::write(dir.path().join(path), b"gone before removal\n").expect("claim source");
+    }
+    let human = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Already absent",
+            "--claim",
+            absent_human,
+        ],
+    );
+    assert_eq!(
+        claimed_paths(&dir, &human),
+        vec![absent_human.to_string()],
+        "the fixture really records a claim"
+    );
+    fs::remove_file(dir.path().join(absent_human)).expect("delete the claim first");
+    assert_eq!(
+        human_success(&run(&dir, &["remove", &human])),
+        claim_reply(&human, "Already absent", None, &[]),
+        "an already-absent claim was not unlinked by this run"
+    );
+
+    let json_id = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Already absent JSON",
+            "--claim",
+            absent_json,
+        ],
+    );
+    fs::remove_file(dir.path().join(absent_json)).expect("delete the claim first");
+    let envelope = json_success(&run(&dir, &["--json", "remove", &json_id]), "remove");
+    assert_eq!(
+        envelope["deleted"],
+        json!([]),
+        "a missing claim is not reported as deleted: {envelope}"
+    );
+}
+
+#[test]
+fn remove_refuses_a_directory_claim_without_touching_the_store_or_the_directory() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+    fs::create_dir(dir.path().join("artifacts")).expect("claim directory");
+    let inside = b"still here\n".to_vec();
+    fs::write(dir.path().join("artifacts/keep.txt"), &inside).expect("file in directory");
+    let id = new_decision(&dir, "Directory claim");
+    let key = "artifacts";
+    overwrite_claims(&dir, &id, key);
+
+    let reason = format!("claim path {key:?} is a directory, not a regular file");
+    let stderr = refuse_unchanged(
+        &dir,
+        &["remove", &id],
+        &[&reason, "found kind: directory", "release it first", key],
+    );
+    assert!(
+        stderr.starts_with(&format!("deccy: {reason}\n")),
+        "exact reason: {stderr:?}"
+    );
+    assert_eq!(
+        evidence_lines(&stderr),
+        vec![
+            format!("node: {id}"),
+            format!("path: {key:?}"),
+            "found kind: directory".to_string(),
+            format!("release it first with deccy claim {id} --release {key}"),
+        ],
+        "the store names the node, the kind and the remedy: {stderr:?}"
+    );
+    assert!(dir.path().join(key).is_dir(), "the directory survives");
+    assert_eq!(
+        fs::read(dir.path().join("artifacts/keep.txt")).expect("file in directory"),
+        inside,
+        "the directory's file is untouched"
+    );
+}
+
+#[test]
+fn remove_refuses_a_parent_escape_claim_without_touching_the_store_or_outside_file() {
+    // The store lives in a nested TempDir so `../` names a file owned by this test alone.
+    let outer = TempDir::new().expect("TempDir");
+    let dir = TempDir::new_in(outer.path()).expect("nested TempDir");
+    must_init(&dir);
+    let outside_name = format!(
+        "{}-outside.md",
+        dir.path()
+            .file_name()
+            .expect("directory name")
+            .to_string_lossy()
+    );
+    let outside = outer.path().join(&outside_name);
+    let outside_bytes = b"outside the store\n".to_vec();
+    fs::write(&outside, &outside_bytes).expect("file outside the store");
+    let key = format!("../{outside_name}");
+    let id = new_decision(&dir, "Escaping claim");
+    overwrite_claims(&dir, &id, &key);
+
+    let reason = format!("claim path {key:?} is not a relative path");
+    let stderr = refuse_unchanged(
+        &dir,
+        &["remove", &id],
+        &[&reason, "never leaves it", "release it first", &key],
+    );
+    assert!(
+        stderr.starts_with(&format!("deccy: {reason}\n")),
+        "exact reason: {stderr:?}"
+    );
+    assert_eq!(
+        evidence_lines(&stderr),
+        vec![
+            format!("node: {id}"),
+            format!("path: {key:?}"),
+            "a claim path is relative to the working directory and never leaves it".to_string(),
+            format!("release it first with deccy claim {id} --release {key}"),
+        ],
+        "the store names the node, the rule and the remedy: {stderr:?}"
+    );
+    assert_eq!(
+        fs::read(&outside).expect("file outside the store"),
+        outside_bytes,
+        "the path outside the store is untouched"
+    );
+}
+
+#[test]
+fn releasing_a_claim_then_removing_keeps_that_file_and_deletes_the_other_claims() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+    fs::create_dir(dir.path().join("artifacts")).expect("claim parent");
+    let kept = b"kept by the release\n".to_vec();
+    let dropped = b"removed with the node\n".to_vec();
+    fs::write(dir.path().join("artifacts/kept.txt"), &kept).expect("kept claim");
+    fs::write(dir.path().join("artifacts/dropped.txt"), &dropped).expect("dropped claim");
+    let id = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Released claim",
+            "--claim",
+            "artifacts/kept.txt",
+            "--claim",
+            "artifacts/dropped.txt",
+        ],
+    );
+
+    let released = run(&dir, &["claim", &id, "--release", "artifacts/kept.txt"]);
+    let _ = human_success(&released);
+    let remaining = claimed_paths(&dir, &id);
+    assert_eq!(
+        remaining,
+        vec!["artifacts/dropped.txt".to_string()],
+        "the remedy drops only the named claim from the record"
+    );
+
+    let output = run(&dir, &["remove", &id]);
+    assert_eq!(
+        human_success(&output),
+        claim_reply(&id, "Released claim", None, &remaining),
+        "only the still-owned claim is reported as deleted"
+    );
+    assert!(!node_path(&dir, &id).exists(), "the record is gone");
+    assert_eq!(
+        fs::read(dir.path().join("artifacts/kept.txt")).expect("released claim"),
+        kept,
+        "a released file survives byte-identical"
+    );
+    assert!(
+        !dir.path().join("artifacts/dropped.txt").exists(),
+        "the other claim is deleted"
+    );
+}
+
+#[test]
+fn remove_help_advertises_only_the_universal_switches() {
+    let dir = TempDir::new().expect("TempDir");
+    let own = human_success(&run(&dir, &["remove", "--help"]));
+    assert!(
+        own.lines().any(|line| line == "usage: deccy remove <id>"),
+        "the verb's own usage line is unchanged: {own:?}"
+    );
+
+    let topic = human_success(&run(&dir, &["help", "remove"]));
+    let flags: Vec<&str> = topic
+        .split_whitespace()
+        .filter(|word| word.starts_with('-'))
+        .collect();
+    assert_eq!(
+        flags,
+        vec!["-h", "-j"],
+        "only the universal switches are advertised: {topic:?}"
+    );
+    for text in [&own, &topic] {
+        assert!(
+            !text.split_whitespace().any(|word| word.starts_with("--")),
+            "no new long flag in help: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn remove_converges_when_claims_and_prose_were_already_deleted() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+
+    // The whole job was interrupted after the two claims and the prose: only the record is left.
+    for path in ["a-full.md", "b-full.md"] {
+        fs::write(dir.path().join(path), format!("{path}\n")).expect("claim source");
+    }
+    fs::write(dir.path().join("full-note.md"), b"prose\n").expect("prose source");
+    let full = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Full retry",
+            "--claim",
+            "a-full.md",
+            "--claim",
+            "b-full.md",
+            "--rationale",
+            "full-note.md",
+        ],
+    );
+    let full_pointer = pointer(&dir, &full).expect("the record names its prose");
+    for path in ["a-full.md", "b-full.md"] {
+        fs::remove_file(dir.path().join(path)).expect("delete the claim by hand");
+    }
+    fs::remove_file(store_dir(&dir).join(&full_pointer)).expect("delete the prose by hand");
+    let before = store_snapshot(&dir);
+    assert_eq!(
+        human_success(&run(&dir, &["remove", &full])),
+        claim_reply(&full, "Full retry", Some(&full_pointer), &[]),
+        "a retry reports no deleted line when every artifact was already gone"
+    );
+    let expected: Vec<_> = before
+        .into_iter()
+        .filter(|(name, _)| name != &format!("nodes/{full}.json"))
+        .collect();
+    assert_eq!(store_snapshot(&dir), expected, "nothing is left behind");
+
+    // Half the job was interrupted: one claim is still present and must be the only deleted line.
+    for path in ["a-partial.md", "b-partial.md"] {
+        fs::write(dir.path().join(path), format!("{path}\n")).expect("claim source");
+    }
+    fs::write(dir.path().join("partial-note.md"), b"prose\n").expect("prose source");
+    let partial = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Partial retry",
+            "--claim",
+            "a-partial.md",
+            "--claim",
+            "b-partial.md",
+            "--rationale",
+            "partial-note.md",
+        ],
+    );
+    let partial_pointer = pointer(&dir, &partial).expect("the record names its prose");
+    fs::remove_file(dir.path().join("a-partial.md")).expect("delete one claim by hand");
+    fs::remove_file(store_dir(&dir).join(&partial_pointer)).expect("delete the prose by hand");
+    assert_eq!(
+        human_success(&run(&dir, &["remove", &partial])),
+        claim_reply(
+            &partial,
+            "Partial retry",
+            Some(&partial_pointer),
+            &["b-partial.md".to_string()]
+        ),
+        "the retry unlinks only what survived"
+    );
+    assert!(!node_path(&dir, &partial).exists(), "the record is gone");
+    assert!(
+        !store_dir(&dir).join(&partial_pointer).exists(),
+        "the prose is gone"
+    );
+    for path in ["a-partial.md", "b-partial.md"] {
+        assert!(!dir.path().join(path).exists(), "{path} is gone");
+    }
+
+    // The same fully-interrupted state in JSON still carries an empty, never null, array.
+    for path in ["a-json.md", "b-json.md"] {
+        fs::write(dir.path().join(path), format!("{path}\n")).expect("claim source");
+    }
+    fs::write(dir.path().join("json-note.md"), b"prose\n").expect("prose source");
+    let retried = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "JSON retry",
+            "--claim",
+            "a-json.md",
+            "--claim",
+            "b-json.md",
+            "--rationale",
+            "json-note.md",
+        ],
+    );
+    let retried_pointer = pointer(&dir, &retried).expect("the record names its prose");
+    for path in ["a-json.md", "b-json.md"] {
+        fs::remove_file(dir.path().join(path)).expect("delete the claim by hand");
+    }
+    fs::remove_file(store_dir(&dir).join(&retried_pointer)).expect("delete the prose by hand");
+    let envelope = json_success(&run(&dir, &["--json", "remove", &retried]), "remove");
+    assert_eq!(
+        envelope["deleted"],
+        json!([]),
+        "a retry with nothing left reports an empty array: {envelope}"
+    );
+    assert!(!node_path(&dir, &retried).exists(), "the record is gone");
 }

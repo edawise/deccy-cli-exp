@@ -19,7 +19,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::canonical;
@@ -449,29 +449,213 @@ pub fn write_node(root: &Path, node: &Node) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// What a removal left behind: the id, the title it had, and the rationale pointer it held.
+// The store keeps its own claim-path helpers instead of sharing the verb's: the input here is
+// a recorded claim key, not an argv path, so a refusal must name the node and use the store's
+// wording (the verb's wording is about claiming, not removing). The house style already prefers
+// per-module helpers over shared machinery, so both modules state their own path rules locally.
+
+/// A claim path is relative and made of ordinary components. An absolute path, `.`, `..` or a
+/// drive prefix could name something outside the working directory, which is never allowed.
+fn relative_claim_path(id: &str, text: &str) -> Result<PathBuf, Refusal> {
+    let path = Path::new(text);
+    let components: Vec<Component<'_>> = path.components().collect();
+    let drive = matches!(
+        components.first(),
+        Some(Component::Normal(name)) if name.to_string_lossy().ends_with(':')
+    );
+    if components.is_empty()
+        || drive
+        || components
+            .iter()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(claim_rule_refusal(
+            id,
+            text,
+            format!("claim path {text:?} is not a relative path"),
+            "a claim path is relative to the working directory and never leaves it",
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Resolve existing components (so an alias of `.deccy` cannot hide the store) and keep absent
+/// ones verbatim. A missing path is not a refusal; it is already the desired state at unlink time.
+fn resolved_claim_path(root: &Path, relative: &Path) -> Option<PathBuf> {
+    let mut resolved = fs::canonicalize(root).ok()?;
+    for part in relative.components() {
+        let Component::Normal(name) = part else {
+            return None;
+        };
+        let next = resolved.join(name);
+        resolved = match fs::canonicalize(&next) {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => next,
+            Err(_) => return None,
+        };
+    }
+    Some(resolved)
+}
+
+/// Whether a recorded claim resolves inside `.deccy/`, including through a symlinked parent.
+fn claim_resolves_inside_store(root: &Path, relative: &Path) -> bool {
+    let Some(claim) = resolved_claim_path(root, relative) else {
+        return false;
+    };
+    let Ok(store_root) = fs::canonicalize(deccy_dir(root)) else {
+        return false;
+    };
+    claim.starts_with(store_root)
+}
+
+/// The four evidence lines every recorded-claim-path refusal shares, ending with the remedy.
+fn claim_rule_refusal(id: &str, text: &str, reason: String, detail: &str) -> Refusal {
+    Refusal::new(reason)
+        .with_evidence(format!("node: {id}"))
+        .with_evidence(format!("path: {text:?}"))
+        .with_evidence(detail.to_string())
+        .with_evidence(format!(
+            "release it first with deccy claim {id} --release {text}"
+        ))
+}
+
+/// A wrong kind for a recorded claim: the reason names the path, the evidence names what was
+/// found and the way to keep the artifact. `found` differs from `kind` for a symlinked parent,
+/// which is the same symlink refusal but names the component that was actually found.
+fn claim_kind_refusal(id: &str, text: &str, kind: &str, found: &str) -> Refusal {
+    claim_rule_refusal(
+        id,
+        text,
+        format!("claim path {text:?} is a {kind}, not a regular file"),
+        &format!("found kind: {found}"),
+    )
+}
+
+/// Unexpected IO while inspecting a claim is still a refusal about that node and that key.
+fn claim_inspection_refusal(id: &str, text: &str, error: &io::Error) -> Refusal {
+    claim_rule_refusal(
+        id,
+        text,
+        format!("could not inspect claim path {text:?}"),
+        &format!("cause: {error}"),
+    )
+}
+
+/// Check one recorded claim key with `symlink_metadata` from the root outwards, so neither the
+/// file nor any parent can redirect an unlink. Absence is fine; the path is never opened.
+fn check_claim_path(root: &Path, id: &str, text: &str) -> Result<PathBuf, Refusal> {
+    let relative = relative_claim_path(id, text)?;
+    if claim_resolves_inside_store(root, &relative) {
+        return Err(claim_rule_refusal(
+            id,
+            text,
+            format!(
+                "claim path {text:?} is inside the store's {} directory",
+                DIR
+            ),
+            "the store's own files are not artifacts",
+        ));
+    }
+
+    let path = root.join(&relative);
+    // Defer `NotADirectory`: a symlinked parent must be named as such before this becomes a
+    // generic inspection error. An absent path is simply tolerated.
+    let mut blocked = None;
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+            blocked = Some(error);
+            None
+        }
+        Err(error) => return Err(claim_inspection_refusal(id, text, &error)),
+    };
+    if metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return Err(claim_kind_refusal(id, text, "symlink", "symlink"));
+    }
+
+    let parts: Vec<Component<'_>> = relative.components().collect();
+    let mut current = root.to_path_buf();
+    for part in &parts[..parts.len() - 1] {
+        let Component::Normal(name) = part else {
+            return Err(claim_inspection_refusal(
+                id,
+                text,
+                &io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a non-ordinary claim component",
+                ),
+            ));
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(claim_kind_refusal(id, text, "symlink", "symlink parent"))
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(claim_inspection_refusal(id, text, &error)),
+        }
+    }
+
+    if let Some(error) = blocked {
+        return Err(claim_inspection_refusal(id, text, &error));
+    }
+    match metadata {
+        Some(metadata) if metadata.is_dir() => {
+            Err(claim_kind_refusal(id, text, "directory", "directory"))
+        }
+        Some(metadata) if !metadata.is_file() => {
+            Err(claim_kind_refusal(id, text, "special file", "special file"))
+        }
+        _ => Ok(path),
+    }
+}
+
+/// What a removal left behind: the id, the title it had, the rationale pointer it held, and the
+/// claim paths this call actually unlinked.
 pub struct Removed {
     pub id: String,
     pub title: String,
     pub rationale: Option<String>,
+    /// Claim paths this call actually unlinked, sorted. A claim whose file was already absent is
+    /// not listed: the reply names what this run did, not what it found missing.
+    pub deleted: Vec<String>,
 }
 
-/// Remove one file, tolerating its absence, and flush the directory that held it.
-fn remove_file_and_sync(path: &Path) -> Result<(), Refusal> {
+/// Remove one file, tolerating its absence, and flush the directory that held it. `true` means
+/// this call unlinked it, so a caller can report exactly what it did rather than what it found.
+fn remove_file_and_sync(path: &Path) -> Result<bool, Refusal> {
     match fs::remove_file(path) {
-        Ok(()) => sync_parent(path)
-            .map_err(|error| io_refusal("sync the directory holding", path, &error)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => {
+            sync_parent(path)
+                .map_err(|error| io_refusal("sync the directory holding", path, &error))?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(io_refusal("remove", path, &error)),
     }
 }
 
-/// Delete one node's record, then the rationale file it points at. Never consults claims.
+/// Delete one node's claims, its prose and finally its record.
 ///
-/// The id is checked before any path is built. The record is read as bytes and parsed strictly,
-/// but its prose is never read, so a node whose prose file is already gone can still be removed.
-/// The record goes first: the only reachable partial state is an unreferenced prose file. A
-/// missing file is already the state we want; no other node or claimed file is consulted.
+/// Every claim path is pre-flighted before the first unlink; then the claims go in sorted order,
+/// the prose, and the record last. The record is read as bytes and parsed strictly, but neither
+/// prose nor claim contents are ever read. The id is checked before any path is built, and the
+/// usual id, parse and id/file-name refusals keep their order.
+///
+/// The record's continued existence means the removal is incomplete, so a failed or interrupted
+/// removal can be retried with the same command and converges: the retry re-reads the record,
+/// tolerates what is already gone and finishes the rest. Deleting the record first would make a
+/// mid-flight failure unrecoverable through the tool (the retry would refuse with no matching
+/// id); record-last leaves at worst a record whose claims or prose are already gone, visible as
+/// `missing_claims` / `missing_rationale` and fixed by that same retry.
+///
+/// Every unlink tolerates `NotFound`, because an already-absent file is the state we want, and
+/// syncs the parent directory. No other node is consulted.
 pub fn remove_node(root: &Path, id: &str) -> Result<Removed, Refusal> {
     check_id(id)?;
 
@@ -489,15 +673,29 @@ pub fn remove_node(root: &Path, id: &str) -> Result<Removed, Refusal> {
         );
     }
 
-    remove_file_and_sync(&path)?;
+    // A hand-written or legacy record can name paths that `check_claim_key` permits but removal
+    // must never follow. Decide all of them now: a refusal on the last key leaves the first
+    // claim, the prose and the record byte-identical.
+    for key in record.claims.keys() {
+        check_claim_path(root, id, key)?;
+    }
+
+    let mut deleted = Vec::new();
+    for key in record.claims.keys() {
+        if remove_file_and_sync(&root.join(key))? {
+            deleted.push(key.clone());
+        }
+    }
     if let Some(pointer) = record.rationale.as_deref() {
         remove_file_and_sync(&deccy_dir(root).join(pointer))?;
     }
+    remove_file_and_sync(&path)?;
 
     Ok(Removed {
         id: record.id,
         title: record.title,
         rationale: record.rationale,
+        deleted,
     })
 }
 
@@ -582,6 +780,7 @@ mod tests {
     use crate::record::Kind;
 
     const ID: &str = "ktvsvszpzoxlzrsoqpvsuztsstmyvqvp";
+    const SIBLING: &str = "zvynlyossromryrnolqmnryrsowlmpuz";
 
     fn rationale_dir(root: &Path) -> PathBuf {
         deccy_dir(root).join(RATIONALE)
@@ -631,6 +830,55 @@ mod tests {
         names(directory)
             .iter()
             .any(|name| name.starts_with(".tmp-"))
+    }
+
+    /// A decision with claims: the digests are arbitrary valid hashes, because removal checks
+    /// the keys' paths rather than re-hashing the artifacts.
+    fn claimed_node(
+        id: &str,
+        pointer: Option<&str>,
+        rationale: Option<&[u8]>,
+        claims: &[&str],
+    ) -> Node {
+        let mut written = node(id, pointer, rationale);
+        written.record.claims = claims
+            .iter()
+            .map(|key| (key.to_string(), canonical::blob_digest(key.as_bytes())))
+            .collect();
+        written
+    }
+
+    /// A hand-written six-field record on disk, built the way the broken-record fixtures are:
+    /// `Record::new` still checks the key, so `../x`, `/abs` and `.deccy/...` are all legal keys
+    /// that only the removal path can refuse. The prose is written beside it so it can be
+    /// compared before and after a refusal.
+    fn handwrite_record(
+        root: &Path,
+        id: &str,
+        claims: &[&str],
+        pointer: &str,
+        prose: &[u8],
+    ) -> Vec<u8> {
+        let record = claimed_node(id, Some(pointer), Some(prose), claims).record;
+        let bytes = record.pretty().expect("pretty record").into_bytes();
+        fs::write(node_path(root, id), &bytes).expect("hand-written record");
+        fs::write(deccy_dir(root).join(pointer), prose).expect("hand-written prose");
+        bytes
+    }
+
+    /// Every claim-path refusal has the same four evidence lines in the same order: the node,
+    /// the key as written, the kind/rule found, and the way to keep the artifact.
+    fn assert_claim_refusal(error: &Refusal, reason: String, key: &str, id: &str, detail: &str) {
+        assert_eq!(error.reason, reason);
+        assert_eq!(
+            error.evidence,
+            vec![
+                format!("node: {id}"),
+                format!("path: {key:?}"),
+                detail.to_string(),
+                format!("release it first with deccy claim {id} --release {key}"),
+            ]
+        );
     }
 
     #[test]
@@ -1070,28 +1318,449 @@ mod tests {
         );
     }
 
+    // 1. Claims go, siblings stay.
     #[test]
-    fn remove_node_leaves_a_claimed_file_byte_identical() {
+    fn remove_node_deletes_claims_and_leaves_a_sibling_untouched() {
         let temp = TempDir::new().expect("TempDir");
         let root = temp.path();
         init(root).expect("init");
 
-        let claims = root.join("notes");
-        fs::create_dir(&claims).expect("notes dir");
-        let claimed = claims.join("a.md");
-        let bytes = b"claimed bytes\nwith a second line";
-        fs::write(&claimed, bytes).expect("claimed file");
+        let first = "notes/a.md";
+        let second = "src/b.rs";
+        let sibling_claim = "notes/sibling.md";
+        fs::create_dir(root.join("notes")).expect("notes dir");
+        fs::create_dir(root.join("src")).expect("src dir");
+        let first_path = root.join(first);
+        let second_path = root.join(second);
+        let sibling_claim_path = root.join(sibling_claim);
+        let first_bytes = b"first claim\n".to_vec();
+        let second_bytes = b"second claim\n".to_vec();
+        fs::write(&first_path, &first_bytes).expect("first claim");
+        fs::write(&second_path, &second_bytes).expect("second claim");
+        fs::write(&sibling_claim_path, b"sibling claim\n").expect("sibling claim");
 
         let pointer = format!("rationale/{ID}.md");
-        write_node(root, &node(ID, Some(&pointer), Some(b"prose"))).expect("write");
+        let sibling_pointer = format!("rationale/{SIBLING}.md");
+        // Delivery order is deliberately unsorted: the record's claim keys are a BTreeMap.
+        write_node(
+            root,
+            &claimed_node(ID, Some(&pointer), Some(b"victim prose"), &[second, first]),
+        )
+        .expect("write victim");
+        write_node(
+            root,
+            &claimed_node(
+                SIBLING,
+                Some(&sibling_pointer),
+                Some(b"sibling prose"),
+                &[sibling_claim],
+            ),
+        )
+        .expect("write sibling");
 
-        remove_node(root, ID).expect("remove");
+        let sibling_record_path = node_path(root, SIBLING);
+        let sibling_prose_path = deccy_dir(root).join(&sibling_pointer);
+        let sibling_record_bytes = fs::read(&sibling_record_path).expect("sibling record before");
+        let sibling_prose_bytes = fs::read(&sibling_prose_path).expect("sibling prose before");
+        let sibling_claim_bytes = fs::read(&sibling_claim_path).expect("sibling claim before");
 
-        assert!(claimed.is_file());
+        let removed = remove_node(root, ID).expect("remove");
         assert_eq!(
-            fs::read(&claimed).expect("claimed file after"),
-            bytes.to_vec()
+            removed.deleted,
+            vec![first.to_string(), second.to_string()],
+            "deleted names only what this run unlinked, sorted"
         );
+        assert!(!first_path.exists(), "the first claim must be gone");
+        assert!(!second_path.exists(), "the second claim must be gone");
+        assert!(!node_path(root, ID).exists(), "the record must be gone");
+        assert!(
+            !deccy_dir(root).join(&pointer).exists(),
+            "the prose must be gone"
+        );
+        assert_eq!(ids(root).expect("ids after"), vec![SIBLING.to_string()]);
+        assert_eq!(
+            fs::read(&sibling_record_path).expect("sibling record after"),
+            sibling_record_bytes
+        );
+        assert_eq!(
+            fs::read(&sibling_prose_path).expect("sibling prose after"),
+            sibling_prose_bytes
+        );
+        assert_eq!(
+            fs::read(&sibling_claim_path).expect("sibling claim after"),
+            sibling_claim_bytes
+        );
+    }
+
+    // 2. Already-absent claim: absence is tolerated and is not reported as deleted.
+    #[test]
+    fn remove_node_reports_only_the_claim_that_was_still_present() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let live = "a-live.md";
+        let gone = "z-gone.md";
+        fs::write(root.join(live), b"live bytes").expect("live claim");
+        fs::write(root.join(gone), b"gone bytes").expect("gone claim");
+        fs::remove_file(root.join(gone)).expect("delete the second claim first");
+
+        let pointer = format!("rationale/{ID}.md");
+        write_node(
+            root,
+            &claimed_node(ID, Some(&pointer), Some(b"prose"), &[live, gone]),
+        )
+        .expect("write");
+
+        let removed = remove_node(root, ID).expect("remove");
+        assert_eq!(removed.deleted, vec![live.to_string()]);
+        assert!(!root.join(live).exists());
+        assert!(!root.join(gone).exists());
+        assert!(!node_path(root, ID).exists(), "the record must be gone");
+        assert!(
+            !deccy_dir(root).join(&pointer).exists(),
+            "the prose must be gone"
+        );
+        assert!(ids(root).expect("ids after").is_empty());
+    }
+
+    // 3. A `..` claim key is legal to parse but never legal to unlink.
+    #[test]
+    fn remove_node_refuses_a_parent_escape_claim_before_unlinking_anything() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root).expect("workspace");
+        init(&root).expect("init");
+
+        let escape = "../outside.md";
+        let valid = "notes/keep.md";
+        let outside = temp.path().join("outside.md");
+        fs::create_dir(root.join("notes")).expect("notes dir");
+        let outside_bytes = b"outside the working directory\n".to_vec();
+        let valid_bytes = b"keep me\n".to_vec();
+        fs::write(&outside, &outside_bytes).expect("outside file");
+        fs::write(root.join(valid), &valid_bytes).expect("second claim");
+
+        let pointer = format!("rationale/{ID}.md");
+        let prose = b"prose to keep";
+        let record_bytes = handwrite_record(&root, ID, &[escape, valid], &pointer, prose);
+
+        let error = refusal(remove_node(&root, ID));
+        assert_claim_refusal(
+            &error,
+            format!("claim path {escape:?} is not a relative path"),
+            escape,
+            ID,
+            "a claim path is relative to the working directory and never leaves it",
+        );
+        assert_eq!(
+            fs::read(&outside).expect("outside file after"),
+            outside_bytes
+        );
+        assert_eq!(
+            fs::read(root.join(valid)).expect("second claim after"),
+            valid_bytes
+        );
+        assert_eq!(
+            fs::read(node_path(&root, ID)).expect("record after refusal"),
+            record_bytes
+        );
+        assert_eq!(
+            fs::read(deccy_dir(&root).join(&pointer)).expect("prose after refusal"),
+            prose.to_vec()
+        );
+    }
+
+    // 4. An absolute key is refused by its spelling, without opening or statting the target.
+    #[test]
+    fn remove_node_refuses_an_absolute_claim_without_touching_its_target() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let target = temp.path().join("absolute-target.md");
+        let absolute = target.to_str().expect("utf-8 absolute path");
+        let target_bytes = b"an absolute path names this exact file\n".to_vec();
+        fs::write(&target, &target_bytes).expect("absolute target");
+
+        let pointer = format!("rationale/{ID}.md");
+        let prose = b"prose to keep";
+        let record_bytes = handwrite_record(root, ID, &[absolute], &pointer, prose);
+
+        let error = refusal(remove_node(root, ID));
+        assert_claim_refusal(
+            &error,
+            format!("claim path {absolute:?} is not a relative path"),
+            absolute,
+            ID,
+            "a claim path is relative to the working directory and never leaves it",
+        );
+        assert_eq!(fs::read(&target).expect("target after"), target_bytes);
+        assert_eq!(
+            fs::read(node_path(root, ID)).expect("record after refusal"),
+            record_bytes
+        );
+        assert_eq!(
+            fs::read(deccy_dir(root).join(&pointer)).expect("prose after refusal"),
+            prose.to_vec()
+        );
+    }
+
+    // 5. A directory key names something that is not an artifact file.
+    #[test]
+    fn remove_node_refuses_a_directory_claim_and_leaves_the_directory_intact() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let directory = "notes/dir";
+        let inside = "notes/dir/inside.txt";
+        fs::create_dir(root.join("notes")).expect("notes dir");
+        fs::create_dir(root.join(directory)).expect("claimed directory");
+        fs::write(root.join(inside), b"inside the directory\n").expect("file inside");
+
+        let pointer = format!("rationale/{ID}.md");
+        let prose = b"prose to keep";
+        let record_bytes = handwrite_record(root, ID, &[directory], &pointer, prose);
+
+        let error = refusal(remove_node(root, ID));
+        assert_claim_refusal(
+            &error,
+            format!("claim path {directory:?} is a directory, not a regular file"),
+            directory,
+            ID,
+            "found kind: directory",
+        );
+        assert!(root.join(directory).is_dir(), "the directory must remain");
+        assert_eq!(
+            fs::read(root.join(inside)).expect("file inside after"),
+            b"inside the directory\n".to_vec()
+        );
+        assert_eq!(
+            fs::read(node_path(root, ID)).expect("record after refusal"),
+            record_bytes
+        );
+        assert_eq!(
+            fs::read(deccy_dir(root).join(&pointer)).expect("prose after refusal"),
+            prose.to_vec()
+        );
+    }
+
+    // 6. Both a symlinked file and a symlinked parent are refused, with their distinct kinds.
+    #[test]
+    fn remove_node_refuses_symlinked_claims_without_touching_their_targets() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let pointer = format!("rationale/{ID}.md");
+        let prose = b"prose to keep";
+        let prose_bytes = prose.to_vec();
+
+        let link_key = "linked.md";
+        let target = temp.path().join("target.md");
+        let target_bytes = b"symlink target\n".to_vec();
+        fs::write(&target, &target_bytes).expect("symlink target");
+        std::os::unix::fs::symlink(&target, root.join(link_key)).expect("symlink claim");
+        let record_bytes = handwrite_record(root, ID, &[link_key], &pointer, prose);
+
+        let error = refusal(remove_node(root, ID));
+        assert_claim_refusal(
+            &error,
+            format!("claim path {link_key:?} is a symlink, not a regular file"),
+            link_key,
+            ID,
+            "found kind: symlink",
+        );
+        assert!(fs::symlink_metadata(root.join(link_key))
+            .expect("link after refusal")
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).expect("target after"), target_bytes);
+        assert_eq!(
+            fs::read(node_path(root, ID)).expect("record after refusal"),
+            record_bytes
+        );
+        assert_eq!(
+            fs::read(deccy_dir(root).join(&pointer)).expect("prose after refusal"),
+            prose_bytes
+        );
+
+        // The parent symlink gets the same reason but names the kind it actually found.
+        let real = root.join("real");
+        fs::create_dir(&real).expect("real parent");
+        let real_file = real.join("file.md");
+        let real_bytes = b"file behind a symlinked parent\n".to_vec();
+        fs::write(&real_file, &real_bytes).expect("file behind alias");
+        std::os::unix::fs::symlink(&real, root.join("alias")).expect("parent symlink");
+        let parent_key = "alias/file.md";
+        let record_bytes = handwrite_record(root, ID, &[parent_key], &pointer, prose);
+
+        let error = refusal(remove_node(root, ID));
+        assert_claim_refusal(
+            &error,
+            format!("claim path {parent_key:?} is a symlink, not a regular file"),
+            parent_key,
+            ID,
+            "found kind: symlink parent",
+        );
+        assert!(fs::symlink_metadata(root.join("alias"))
+            .expect("parent link after refusal")
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&real_file).expect("real file after"), real_bytes);
+        assert_eq!(
+            fs::read(node_path(root, ID)).expect("record after refusal"),
+            record_bytes
+        );
+        assert_eq!(
+            fs::read(deccy_dir(root).join(&pointer)).expect("prose after refusal"),
+            prose_bytes
+        );
+    }
+
+    // 7. A claim into .deccy/ is refused and the node it names stays readable.
+    #[test]
+    fn remove_node_refuses_a_claim_inside_the_store_and_leaves_the_target_readable() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let sibling_pointer = format!("rationale/{SIBLING}.md");
+        write_node(
+            root,
+            &node(SIBLING, Some(&sibling_pointer), Some(b"sibling prose")),
+        )
+        .expect("write target node");
+        let target_path = node_path(root, SIBLING);
+        let target_bytes = fs::read(&target_path).expect("target record before");
+
+        let store_key = format!(".deccy/nodes/{SIBLING}.json");
+        let pointer = format!("rationale/{ID}.md");
+        let prose = b"prose to keep";
+        let record_bytes = handwrite_record(root, ID, &[store_key.as_str()], &pointer, prose);
+
+        let error = refusal(remove_node(root, ID));
+        assert_claim_refusal(
+            &error,
+            format!("claim path {store_key:?} is inside the store's .deccy directory"),
+            &store_key,
+            ID,
+            "the store's own files are not artifacts",
+        );
+        assert_eq!(
+            fs::read(&target_path).expect("target record after"),
+            target_bytes
+        );
+        assert_eq!(
+            read_node(root, SIBLING)
+                .expect("target still readable")
+                .record
+                .id,
+            SIBLING
+        );
+        assert_eq!(
+            fs::read(node_path(root, ID)).expect("record after refusal"),
+            record_bytes
+        );
+        assert_eq!(
+            fs::read(deccy_dir(root).join(&pointer)).expect("prose after refusal"),
+            prose.to_vec()
+        );
+    }
+
+    // 8. Pre-flight is over every claim before the first unlink: the safe key sorts first.
+    #[test]
+    fn remove_node_checks_all_claims_before_unlinking_the_safe_one() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let safe = "a-safe.md";
+        let directory = "z-directory";
+        assert!(
+            safe < directory,
+            "the safe key must sort before the directory"
+        );
+        fs::create_dir(root.join(directory)).expect("claimed directory");
+        let inside = "z-directory/inside.txt";
+        fs::write(root.join(inside), b"inside\n").expect("file inside");
+        let safe_bytes = b"safe claim, unlinked only if every check passes\n".to_vec();
+        fs::write(root.join(safe), &safe_bytes).expect("safe claim");
+
+        let pointer = format!("rationale/{ID}.md");
+        let prose = b"prose to keep";
+        let record_bytes = handwrite_record(root, ID, &[directory, safe], &pointer, prose);
+
+        let error = refusal(remove_node(root, ID));
+        assert_claim_refusal(
+            &error,
+            format!("claim path {directory:?} is a directory, not a regular file"),
+            directory,
+            ID,
+            "found kind: directory",
+        );
+        assert_eq!(
+            fs::read(root.join(safe)).expect("safe claim after"),
+            safe_bytes
+        );
+        assert_eq!(
+            fs::read(root.join(inside)).expect("file inside after"),
+            b"inside\n".to_vec()
+        );
+        assert_eq!(
+            fs::read(deccy_dir(root).join(&pointer)).expect("prose after refusal"),
+            prose.to_vec()
+        );
+        assert_eq!(
+            fs::read(node_path(root, ID)).expect("record after refusal"),
+            record_bytes,
+            "the record must stay: its continued existence means the removal is incomplete"
+        );
+    }
+
+    // 9. A successful multi-claim removal leaves no record and no litter behind.
+    #[test]
+    fn remove_node_unlinks_every_claim_and_leaves_no_record_or_temp_file() {
+        let temp = TempDir::new().expect("TempDir");
+        let root = temp.path();
+        init(root).expect("init");
+
+        let claims = ["notes/a.md", "notes/c.md", "src/b.rs"];
+        fs::create_dir(root.join("notes")).expect("notes dir");
+        fs::create_dir(root.join("src")).expect("src dir");
+        for claim in claims {
+            fs::write(root.join(claim), claim.as_bytes()).expect("claim file");
+        }
+
+        let pointer = format!("rationale/{ID}.md");
+        write_node(
+            root,
+            &claimed_node(ID, Some(&pointer), Some(b"prose"), &claims),
+        )
+        .expect("write");
+        assert!(!has_temp(&nodes_dir(root)));
+
+        let removed = remove_node(root, ID).expect("remove");
+        assert_eq!(
+            removed.deleted,
+            claims
+                .iter()
+                .map(|claim| claim.to_string())
+                .collect::<Vec<_>>(),
+            "the reply names the paths this run unlinked, sorted"
+        );
+        assert!(!has_temp(&nodes_dir(root)), "no .tmp- file in nodes/");
+        assert_eq!(names(&nodes_dir(root)), Vec::<String>::new());
+        assert!(ids(root).expect("ids after").is_empty());
+        assert!(!node_path(root, ID).exists(), "the record must be gone");
+        assert!(
+            !deccy_dir(root).join(&pointer).exists(),
+            "the prose must be gone"
+        );
+        for claim in claims {
+            assert!(!root.join(claim).exists(), "{claim} must be gone");
+        }
     }
 
     #[test]
