@@ -63,7 +63,7 @@ when empty. An unknown or missing field is a refusal, never silently ignored.
   extension or none. `deccy` never parses it; it hashes the bytes and writes them through.
 - `claims` — `path → BLAKE3("deccy-blob\n" ‖ bytes)`, one entry per line, sorted by path.
   Ownership plus a snapshot of what the node owns; the file must exist, and `--create` is the
-  explicit way to make an empty one.
+  explicit way to make an empty one. `remove` deletes the files a node claims; release a claim first with `deccy claim <id> --release <path>` to keep an artifact.
 - `head` / `tail` — one `{"at": …, "id": …}` pin per line, sorted by id, absent on decisions and
   possibly empty on a connector: `new` writes a skeleton connector with no ends, `link` fills them
   one end at a time, and `link --clear tail` / `link --clear head` are repeatable writes that empty
@@ -134,7 +134,7 @@ These are the twelve verbs of §5. No verb writes to a VCS, and no verb needs on
 | `rationale <id> [--file P\|-] [--path P]` | replace the prose from file, stdin or `$EDITOR`, or re-point the record | the new path is outside `rationale/` or not normalised |
 | `claim <id> [<path>]... [--create] [--refresh] [--release <path>]...` | snapshot or drop ownership; `--create` makes an absent path first, parents must exist | takeover by another node; absent path without `--create`; a symlink; a directory |
 | `link <connector> [--tail ID]... [--head ID]... [--clear END]... [--repin]` | replace an end, write an empty end with repeatable `--clear tail`/`--clear head`, or re-pin existing ends at current digests | not a connector; self-pin; a cycle the new ends would close; a dangling id; an invalid `--clear` value; `--clear` with `--repin`; `--clear <end>` with `--tail`/`--head` naming that same end |
-| `remove <id>` | delete one node's record and the prose it points at, if any | a connector still names it; a sibling record is unreadable; another readable node points at the same rationale |
+| `remove <id>` | delete the node's record, its prose and every file it claims | a sibling record is unreadable; a connector still names it; another readable node points at the same rationale; another readable node claims one of the same paths; a claimed path that is not a plain relative file — a symlink, a directory, a path leaving the working directory, or one inside `.deccy/` |
 | `status [--json]` | counts, stale ends as `expects … has …`, drift as `expected … has …`, collisions, orphans, nodes with no rationale, and any difference from the current revision | — (exit 0; it is a report) |
 | `validate [--merge \| --since REV] [--json]` | every structural problem, all of them, then a summary; `--merge` adds §4, `--since REV` runs it against one revision | — (exit 1 if `problems > 0`; refusal at 1 for `--merge` with no VCS) |
 | `explain <path> [--json]` | the node owning a file, plus, with a VCS, the change that last touched it | no owner, or more than one |
@@ -207,7 +207,7 @@ like bad JSON; `show` still prints the bytes on disk. With no VCS, `status` prin
 ## Losses
 
 - No VCS writes means no `log`, `diff`, `land` or `hooks` verbs. `jj` and `git` own those.
-- No undo. Removal deletes up to two files, the record and its prose; recovery, if any, is from the VCS's retained bytes — normally the committed files.
+- No undo. Removal deletes up to two store files, the record and its prose, plus every claimed artifact, by path with no hash check — a drifted claim is deleted too. Recovery, if any, is from the VCS's retained bytes — normally the committed files.
 - No custody: nothing proves a *change* stayed inside the paths its node owns. Drift checks the
   other direction only, that the artifact still matches the record.
 - No attribution act: `claim --refresh` re-snapshots hashes; nothing says "this edit belongs to
