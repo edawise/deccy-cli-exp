@@ -18,7 +18,7 @@ use tempfile::TempDir;
 
 /// §5's verb table, in the plan's order. The table is pinned by content, not by order: the frozen
 /// boundary fixes the names, not the order in which a verb list prints them.
-const VERBS: [&str; 11] = [
+const VERBS: [&str; 12] = [
     "init",
     "new",
     "show",
@@ -27,6 +27,7 @@ const VERBS: [&str; 11] = [
     "rationale",
     "claim",
     "link",
+    "remove",
     "status",
     "validate",
     "explain",
@@ -122,7 +123,7 @@ fn an_unknown_verb_is_refused_by_name() {
 }
 
 #[test]
-fn help_and_dash_dash_help_print_the_same_eleven_verb_table() {
+fn help_and_dash_dash_help_print_the_same_twelve_verb_table() {
     let dir = TempDir::new().expect("TempDir");
 
     for args in [["--help"].as_slice(), ["help"].as_slice()] {
@@ -147,7 +148,7 @@ fn help_topic_prints_that_verbs_own_help() {
     let dir = TempDir::new().expect("TempDir");
     let mut seen = Vec::new();
 
-    for verb in ["init", "status", "validate"] {
+    for verb in ["init", "status", "validate", "remove"] {
         let output = run(&dir, &["help", verb]);
         assert_eq!(code(&output), 0, "help {verb} succeeds: {output:?}");
         assert!(
@@ -350,7 +351,7 @@ fn twice_global_json_inserts_only_one_switch() {
 }
 
 #[test]
-fn help_lists_the_eleven_verbs_in_section_five_order() {
+fn help_lists_the_twelve_verbs_in_section_five_order() {
     let dir = TempDir::new().expect("TempDir");
     let output = run(&dir, &["--help"]);
 

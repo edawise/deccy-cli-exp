@@ -21,7 +21,7 @@
 //! that blocked it, never a failure envelope at exit 0. A reply also carries its own verdict:
 //! `validate` prints its whole report and exits 1 when it finds problems, with no `error` field,
 //! because a report is not a refusal. There are no `route`/`version` modules here: the CLI layer
-//! owns its own dispatch, help and version text for these eleven verbs.
+//! owns its own dispatch, help and version text for these twelve verbs.
 
 pub mod canonical;
 pub mod flags;
@@ -84,6 +84,10 @@ pub const VERBS: &[Verb] = &[
         run: verbs::link::run,
     },
     Verb {
+        name: "remove",
+        run: verbs::remove::run,
+    },
+    Verb {
         name: "status",
         run: verbs::status::run,
     },
@@ -111,6 +115,10 @@ const SUMMARIES: &[(&str, &str)] = &[
     ("rationale", "write or re-point a node's rationale"),
     ("claim", "snapshot, refresh or release file ownership"),
     ("link", "replace connector ends or re-pin them"),
+    (
+        "remove",
+        "remove a node, refusing while a connector names it",
+    ),
     ("status", "report the graph's current state"),
     (
         "validate",
@@ -119,7 +127,7 @@ const SUMMARIES: &[(&str, &str)] = &[
     ("explain", "find the node that owns a path"),
 ];
 
-/// Dispatch-only aliases. The verb table above stays exactly §5's eleven names; an alias resolves
+/// Dispatch-only aliases. The verb table above stays exactly §5's twelve names; an alias resolves
 /// to a canonical name before lookup, so help, JSON envelopes, refusals and replies all print the
 /// canonical verb. Only the first argv word is eligible — `deccy show ls` still means node `ls`.
 /// `l` and `s` are deliberately absent: each would have to pick between two verbs.
@@ -137,6 +145,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("i", "init"),
     ("r", "rationale"),
     ("v", "validate"),
+    ("rm", "remove"),
 ];
 
 /// The short spellings of the three dispatch-layer words, accepted before the verb name.
@@ -481,6 +490,7 @@ fn short_flags(name: &str) -> &'static [Alias] {
         "rationale" => verbs::rationale::SHORT,
         "claim" => verbs::claim::SHORT,
         "link" => verbs::link::SHORT,
+        "remove" => verbs::remove::SHORT,
         "status" => verbs::status::SHORT,
         "validate" => verbs::validate::SHORT,
         "explain" => verbs::explain::SHORT,
@@ -751,6 +761,7 @@ mod tests {
                 "rationale",
                 "claim",
                 "link",
+                "remove",
                 "status",
                 "validate",
                 "explain",
