@@ -4,14 +4,17 @@
 //! deleted. The id is resolved against the ids on disk, the record is read strictly and checked
 //! against its file name, and the graph is loaded: an unreadable record could hide a reference,
 //! a connector may still name this node at either end, and another readable node may share its
-//! rationale pointer. Those are the only refusals this verb decides, in that order. Only when
-//! all three checks pass does the store remove the node.
+//! rationale pointer, or another readable node may claim one of the same paths. Two nodes
+//! claiming one path is a `validate` collision, and removal must not resolve a collision by
+//! deleting the file. Those are the only refusals this verb decides, in that order. Only when
+//! all four checks pass does the store remove the node.
 //!
 //! The store pre-flights every claim path and deletes the claims first, then the prose and
 //! finally the record. Claim-path refusals therefore come from `store::remove_node` and happen
-//! after this verb's three checks: a connector still names the node, an unreadable sibling
-//! record could hide a reference, or another readable node points at the same rationale. The
-//! record stays until the end so an interrupted removal can be retried with the same command.
+//! after this verb's four checks: a connector still names the node, an unreadable sibling
+//! record could hide a reference, another readable node points at the same rationale, or another
+//! readable node claims the same path. The record stays until the end so an interrupted removal
+//! can be retried with the same command.
 //!
 //! The documented way to keep an artifact is to release the claim first:
 //! `deccy claim <id> --release <path>` before removing. There is no flag to keep claims and no
@@ -194,6 +197,32 @@ fn apply(root: &Path, prefix: &str) -> Result<store::Removed, Refusal> {
                     ),
             );
         }
+    }
+
+    for path in record.claims.keys() {
+        let others: Vec<&String> = match graph.claim_owners.get(path) {
+            Some(owners) => owners.iter().filter(|owner| *owner != &id).collect(),
+            None => continue,
+        };
+        if others.is_empty() {
+            continue;
+        }
+        let count = others.len();
+        let reason = if count == 1 {
+            format!("claim path {path:?} is also claimed by {}", others[0])
+        } else {
+            format!("claim path {path:?} is also claimed by {count} nodes")
+        };
+        let mut refusal = Refusal::new(reason).with_evidence(format!("path: {path:?}"));
+        for other in &others {
+            refusal = refusal.with_evidence(format!("other node: {other}"));
+        }
+        return Err(refusal
+            .with_evidence(format!(
+                "release it first with deccy claim {} --release {path}",
+                others[0]
+            ))
+            .with_evidence("or fix the collision deccy validate reports"));
     }
 
     store::remove_node(root, id)

@@ -169,6 +169,41 @@ fn evidence_lines(stderr: &str) -> Vec<String> {
         .collect()
 }
 
+/// A refusal under `--json`: exit 1, no human diagnostic, one `ok:false` object whose error and
+/// evidence are exactly the human form's. Callers also check that nothing was written.
+fn json_refusal(output: &Output, reason: &str, expected: &[String]) -> Value {
+    assert_eq!(code(output), 1, "a JSON refusal exits 1: {output:?}");
+    assert!(
+        output.stderr.is_empty(),
+        "a JSON refusal writes no human diagnostic: {output:?}"
+    );
+    let envelope = one_json(output);
+    let mut keys: Vec<&String> = envelope.as_object().expect("object").keys().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["error", "evidence", "ok"],
+        "the refusal fact set: {envelope}"
+    );
+    assert_eq!(envelope["ok"].as_bool(), Some(false), "{envelope}");
+    assert_eq!(
+        envelope["error"].as_str(),
+        Some(reason),
+        "the JSON reason matches the human reason: {envelope}"
+    );
+    let evidence: Vec<String> = envelope["evidence"]
+        .as_array()
+        .expect("evidence is an array")
+        .iter()
+        .map(|line| line.as_str().expect("evidence is a string").to_string())
+        .collect();
+    assert_eq!(
+        evidence, expected,
+        "the JSON evidence matches the human evidence: {envelope}"
+    );
+    envelope
+}
+
 // ---------------------------------------------------------------- files on disk
 
 fn snapshot_at(base: &Path, relative: &str, out: &mut Vec<(String, Vec<u8>)>) {
@@ -2033,4 +2068,426 @@ fn remove_converges_when_claims_and_prose_were_already_deleted() {
         "a retry with nothing left reports an empty array: {envelope}"
     );
     assert!(!node_path(&dir, &retried).exists(), "the record is gone");
+}
+
+// ================================================================ stage 5d: shared claim paths
+
+#[test]
+fn remove_refuses_one_shared_claim_path_in_human_and_json_without_writing() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+    fs::create_dir(dir.path().join("src")).expect("create claim parent");
+    let shared = "src/shared.rs";
+    let shared_bytes = b"shared content\n".to_vec();
+    fs::write(dir.path().join(shared), &shared_bytes).expect("shared claim");
+    let target = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Shared path target",
+            "--claim",
+            shared,
+        ],
+    );
+    assert_eq!(claimed_paths(&dir, &target), vec![shared.to_string()]);
+    let other = new_decision(&dir, "Other owner");
+    // `new`/`claim` refuse an already-owned path, so the second owner is hand-written, as in the
+    // shared-rationale fixtures above. The resulting store is a validate collision.
+    overwrite_claims(&dir, &other, shared);
+    assert_eq!(claimed_paths(&dir, &other), vec![shared.to_string()]);
+    let validate = String::from_utf8_lossy(&run(&dir, &["validate"]).stdout).into_owned();
+    assert!(
+        validate.contains("collision")
+            && validate.contains(shared)
+            && validate.contains(&target)
+            && validate.contains(&other),
+        "the fixture is really a validate collision: {validate:?}"
+    );
+
+    let reason = format!("claim path {shared:?} is also claimed by {other}");
+    let evidence = vec![
+        format!("path: {shared:?}"),
+        format!("other node: {other}"),
+        format!("release it first with deccy claim {other} --release {shared}"),
+        "or fix the collision deccy validate reports".to_string(),
+    ];
+    let store_before = store_snapshot(&dir);
+    let stderr = refuse_unchanged(&dir, &["remove", &target], &[&reason]);
+    assert!(
+        stderr.starts_with(&format!("deccy: {reason}\n")),
+        "exact reason: {stderr:?}"
+    );
+    assert_eq!(
+        evidence_lines(&stderr),
+        evidence,
+        "exact evidence, in order: {stderr:?}"
+    );
+    assert!(node_path(&dir, &target).is_file(), "nothing was removed");
+    assert_eq!(
+        fs::read(dir.path().join(shared)).expect("shared claim"),
+        shared_bytes,
+        "the shared file is byte-identical"
+    );
+
+    let output = run(&dir, &["--json", "remove", &target]);
+    json_refusal(&output, &reason, &evidence);
+    assert_eq!(
+        store_snapshot(&dir),
+        store_before,
+        "the JSON refusal writes nothing under .deccy/"
+    );
+    assert_eq!(
+        fs::read(dir.path().join(shared)).expect("shared claim"),
+        shared_bytes,
+        "the JSON refusal leaves the shared file byte-identical"
+    );
+}
+
+#[test]
+fn remove_refuses_two_other_claimants_with_a_plural_reason_and_sorted_evidence() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+    let shared = "shared.txt";
+    fs::write(dir.path().join(shared), b"three owners\n").expect("shared claim");
+    let target = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Three-way target",
+            "--claim",
+            shared,
+        ],
+    );
+    // Created late-first: only the ids read from stdout decide the evidence order.
+    let late = must_new_env(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Late-sorting owner",
+        ],
+        &[("DECCY_ID_SEED", LATE_SORT_SEED)],
+    );
+    let early = must_new_env(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Early-sorting owner",
+        ],
+        &[("DECCY_ID_SEED", EARLY_SORT_SEED)],
+    );
+    assert_id(&late);
+    assert_id(&early);
+    assert!(
+        early < late,
+        "the seeded ids sort opposite to creation: {early:?} then {late:?}"
+    );
+    overwrite_claims(&dir, &late, shared);
+    overwrite_claims(&dir, &early, shared);
+    let mut others = vec![late, early];
+    others.sort();
+
+    let reason = format!("claim path {shared:?} is also claimed by 2 nodes");
+    let evidence = vec![
+        format!("path: {shared:?}"),
+        format!("other node: {}", others[0]),
+        format!("other node: {}", others[1]),
+        format!(
+            "release it first with deccy claim {} --release {shared}",
+            others[0]
+        ),
+        "or fix the collision deccy validate reports".to_string(),
+    ];
+    let stderr = refuse_unchanged(&dir, &["remove", &target], &[&reason]);
+    assert!(
+        stderr.starts_with(&format!("deccy: {reason}\n")),
+        "exact plural reason: {stderr:?}"
+    );
+    assert_eq!(
+        evidence_lines(&stderr),
+        evidence,
+        "both owners sorted, then the remedy naming the first: {stderr:?}"
+    );
+    assert!(node_path(&dir, &target).is_file());
+}
+
+#[test]
+fn remove_refuses_a_shared_rationale_before_a_shared_claim_path() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+    let shared = "shared.rs";
+    fs::write(dir.path().join(shared), b"claimed by two\n").expect("shared claim");
+    fs::write(dir.path().join("note.md"), b"Shared prose.\n").expect("prose source");
+    let target = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Both conditions",
+            "--claim",
+            shared,
+            "--rationale",
+            "note.md",
+        ],
+    );
+    let shared_pointer = pointer(&dir, &target).expect("the target owns the prose");
+
+    let reason_owner = new_decision(&dir, "Other reason");
+    let mut value = record(&dir, &reason_owner);
+    value["rationale"] = json!(shared_pointer);
+    fs::write(
+        node_path(&dir, &reason_owner),
+        serde_json::to_vec_pretty(&value).expect("encode fixture"),
+    )
+    .expect("write the second rationale owner");
+    let claim_owner = new_decision(&dir, "Other claimant");
+    overwrite_claims(&dir, &claim_owner, shared);
+
+    // Both refusals are armed: the same pointer and the same claim path are owned elsewhere.
+    assert_eq!(
+        pointer(&dir, &reason_owner).as_deref(),
+        Some(shared_pointer.as_str())
+    );
+    assert!(claimed_paths(&dir, &target).contains(&shared.to_string()));
+    assert!(claimed_paths(&dir, &claim_owner).contains(&shared.to_string()));
+
+    let reason = format!("rationale {shared_pointer} is also {reason_owner}'s reasoning");
+    let stderr = refuse_unchanged(&dir, &["remove", &target], &[&reason]);
+    assert!(
+        stderr.starts_with(&format!("deccy: {reason}\n")),
+        "the rationale refusal wins: {stderr:?}"
+    );
+    assert!(
+        stderr.contains(&format!("pointer: {shared_pointer}"))
+            && stderr.contains(&format!("other node: {reason_owner}"))
+            && stderr.contains("removing this node would delete prose another record points at"),
+        "the rationale evidence is intact: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("claim path")
+            && !stderr.contains("also claimed by")
+            && !stderr.contains(&format!("other node: {claim_owner}"))
+            && !stderr.contains("fix the collision"),
+        "the shared-claim check never reported: {stderr:?}"
+    );
+    assert!(node_path(&dir, &target).is_file());
+    assert_eq!(
+        fs::read(dir.path().join(shared)).expect("shared claim"),
+        b"claimed by two\n",
+        "the shared file survives"
+    );
+}
+
+#[test]
+fn remove_refuses_a_shared_claim_without_deleting_the_unshared_claim() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+    // The unshared path sorts first, so reaching the shared path needs a walk over all claims.
+    let alone = "a-alone.txt";
+    let shared = "z-shared.txt";
+    let alone_bytes = b"only this node\n".to_vec();
+    let shared_bytes = b"shared content\n".to_vec();
+    fs::write(dir.path().join(alone), &alone_bytes).expect("unshared claim");
+    fs::write(dir.path().join(shared), &shared_bytes).expect("shared claim");
+    let target = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Two claims, one shared",
+            "--claim",
+            alone,
+            "--claim",
+            shared,
+        ],
+    );
+    assert_eq!(
+        claimed_paths(&dir, &target),
+        vec![alone.to_string(), shared.to_string()]
+    );
+    let other = new_decision(&dir, "Second owner");
+    overwrite_claims(&dir, &other, shared);
+
+    let reason = format!("claim path {shared:?} is also claimed by {other}");
+    let evidence = vec![
+        format!("path: {shared:?}"),
+        format!("other node: {other}"),
+        format!("release it first with deccy claim {other} --release {shared}"),
+        "or fix the collision deccy validate reports".to_string(),
+    ];
+    let store_before = store_snapshot(&dir);
+    let stderr = refuse_unchanged(&dir, &["remove", &target], &[&reason]);
+    assert!(
+        stderr.starts_with(&format!("deccy: {reason}\n")),
+        "the shared path is named, not the unshared one: {stderr:?}"
+    );
+    assert_eq!(
+        evidence_lines(&stderr),
+        evidence,
+        "exact evidence: {stderr:?}"
+    );
+    assert_eq!(store_snapshot(&dir), store_before);
+    assert!(node_path(&dir, &target).is_file(), "the record survives");
+    assert_eq!(
+        fs::read(dir.path().join(alone)).expect("unshared claim"),
+        alone_bytes,
+        "the unshared claim is still present, byte-identical"
+    );
+    assert_eq!(
+        fs::read(dir.path().join(shared)).expect("shared claim"),
+        shared_bytes,
+        "the shared claim is untouched"
+    );
+}
+
+#[test]
+fn remove_refuses_an_unreadable_sibling_before_reporting_a_shared_claim() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+    let shared = "shared.txt";
+    let shared_bytes = b"shared content\n".to_vec();
+    fs::write(dir.path().join(shared), &shared_bytes).expect("shared claim");
+    let target = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Target with a broken sibling",
+            "--claim",
+            shared,
+        ],
+    );
+    let other = new_decision(&dir, "Readable owner");
+    overwrite_claims(&dir, &other, shared);
+    // This sibling might claim the path, but an unreadable record is not a readable owner.
+    let broken = new_decision(&dir, "Broken sibling");
+    overwrite_claims(&dir, &broken, shared);
+    fs::write(node_path(&dir, &broken), b"{\n  \"id\": \n").expect("broken sibling");
+
+    let reason = "1 record is unreadable, so a reference could be hidden";
+    let stderr = refuse_unchanged(
+        &dir,
+        &["remove", &target],
+        &[reason, "run deccy validate to name them"],
+    );
+    assert!(
+        stderr.starts_with(&format!("deccy: {reason}\n")),
+        "the unreadable-record refusal wins: {stderr:?}"
+    );
+    assert_eq!(
+        evidence_lines(&stderr),
+        vec!["run deccy validate to name them".to_string()],
+        "the unreadable-record evidence only: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("claim path")
+            && !stderr.contains("also claimed by")
+            && !stderr.contains(&format!("other node: {other}"))
+            && !stderr.contains("fix the collision"),
+        "no shared-claim refusal was emitted: {stderr:?}"
+    );
+    assert!(node_path(&dir, &target).is_file());
+    assert_eq!(
+        fs::read(dir.path().join(shared)).expect("shared claim"),
+        shared_bytes,
+        "the shared file is untouched"
+    );
+}
+
+#[test]
+fn remove_refuses_the_first_shared_path_in_sorted_order_when_two_paths_collide() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+    let first = "a-first.txt";
+    let second = "z-second.txt";
+    for path in [first, second] {
+        fs::write(dir.path().join(path), format!("{path} content\n")).expect("claim source");
+    }
+    let target = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Two colliding paths",
+            "--claim",
+            second,
+            "--claim",
+            first,
+        ],
+    );
+    assert_eq!(
+        claimed_paths(&dir, &target),
+        vec![first.to_string(), second.to_string()]
+    );
+    let first_owner = new_decision(&dir, "Owner of first path");
+    let second_owner = new_decision(&dir, "Owner of second path");
+    overwrite_claims(&dir, &second_owner, second);
+    overwrite_claims(&dir, &first_owner, first);
+
+    let reason = format!("claim path {first:?} is also claimed by {first_owner}");
+    let evidence = vec![
+        format!("path: {first:?}"),
+        format!("other node: {first_owner}"),
+        format!("release it first with deccy claim {first_owner} --release {first}"),
+        "or fix the collision deccy validate reports".to_string(),
+    ];
+    let stderr = refuse_unchanged(&dir, &["remove", &target], &[&reason]);
+    assert!(
+        stderr.starts_with(&format!("deccy: {reason}\n")),
+        "the first sorted shared path is reported: {stderr:?}"
+    );
+    assert_eq!(
+        evidence_lines(&stderr),
+        evidence,
+        "exact evidence: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains(second),
+        "the later shared path is not reported: {stderr:?}"
+    );
+    assert_eq!(
+        fs::read(dir.path().join(first)).expect("first claim"),
+        b"a-first.txt content\n",
+        "the first shared file survives"
+    );
+    assert_eq!(
+        fs::read(dir.path().join(second)).expect("second claim"),
+        b"z-second.txt content\n",
+        "the later shared file survives too"
+    );
 }
