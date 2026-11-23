@@ -1268,3 +1268,233 @@ fn a_full_id_wins_over_another_id_with_the_same_long_prefix() {
         "the overlapping id survives"
     );
 }
+
+// ================================================================ stage 3: link --clear
+
+#[test]
+fn clear_tail_frees_the_only_target_and_leaves_a_clean_graph() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+    // Ids are seeded, then read back from the tool's own stdout.
+    let decision = must_new_env(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "decision",
+            "--type",
+            "text",
+            "--title",
+            "Only target",
+        ],
+        &[("DECCY_ID_SEED", "m7e-clear-target")],
+    );
+    let connector = must_new_env(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "connector",
+            "--type",
+            "ears",
+            "--title",
+            "Single end",
+            "--tail",
+            &decision,
+        ],
+        &[("DECCY_ID_SEED", "m7e-clear-connector")],
+    );
+    let before = record(&dir, &connector);
+    assert_eq!(before["head"], json!([]), "the head starts empty");
+    assert_eq!(
+        before["tail"]
+            .as_array()
+            .and_then(|pins| pins.first())
+            .and_then(|pin| pin["id"].as_str()),
+        Some(decision.as_str()),
+        "the connector's only end names the decision"
+    );
+
+    let reason = format!("node {decision} is still named by 1 connector");
+    let stderr = refuse_unchanged(
+        &dir,
+        &["remove", &decision],
+        &[&reason, connector.as_str(), "--clear tail"],
+    );
+    assert!(stderr.contains(&reason), "exact reason: {stderr:?}");
+    assert!(
+        node_path(&dir, &decision).is_file(),
+        "nothing was removed yet"
+    );
+
+    let output = run(&dir, &["link", &connector, "--clear", "tail"]);
+    let _ = human_success(&output);
+    let after = record(&dir, &connector);
+    assert_eq!(
+        after["tail"],
+        json!([]),
+        "the tail is an empty array on disk"
+    );
+    assert_eq!(after["head"], before["head"], "the head is untouched");
+
+    let status = human_success(&run(&dir, &["status"]));
+    assert!(
+        status
+            .lines()
+            .any(|line| line == format!("orphan {connector}")),
+        "a connector with no ends is a status orphan: {status:?}"
+    );
+    assert_eq!(
+        human_success(&run(&dir, &["validate"])),
+        "valid 0 problems\n",
+        "an empty-ended connector is not a validate problem"
+    );
+
+    let output = run(&dir, &["remove", &decision]);
+    assert_eq!(
+        human_success(&output),
+        format!("id {decision}\ntitle Only target\nprose none\n"),
+        "the decision is free once the end is cleared"
+    );
+    assert!(!node_path(&dir, &decision).exists());
+    assert_eq!(
+        human_success(&run(&dir, &["validate"])),
+        "valid 0 problems\n",
+        "the graph stays green after the removal"
+    );
+}
+
+#[test]
+fn clearing_an_already_empty_end_succeeds_and_leaves_the_record_valid() {
+    let dir = TempDir::new().expect("TempDir");
+    must_init(&dir);
+    let tail = new_decision(&dir, "Tail stays");
+    let connector = must_new(
+        &dir,
+        &[
+            "new",
+            "--kind",
+            "connector",
+            "--type",
+            "ears",
+            "--title",
+            "Empty head",
+            "--tail",
+            &tail,
+        ],
+    );
+    assert_eq!(record(&dir, &connector)["head"], json!([]));
+
+    let output = run(&dir, &["link", &connector, "--clear", "head"]);
+    let _ = human_success(&output);
+
+    let value = record(&dir, &connector);
+    assert_eq!(value["head"], json!([]), "still empty, still strict JSON");
+    let tail_ids: Vec<&str> = value["tail"]
+        .as_array()
+        .expect("tail is an array")
+        .iter()
+        .map(|pin| pin["id"].as_str().expect("a pin id"))
+        .collect();
+    assert_eq!(tail_ids, vec![tail.as_str()], "the other end is untouched");
+}
+
+#[test]
+fn clear_bogus_is_refused_by_name_without_writing() {
+    let dir = TempDir::new().expect("TempDir");
+    let (connector, _tail, _head) = two_end_fixture(&dir);
+    let reason = "--clear bogus is not an end";
+    let stderr = refuse_unchanged(
+        &dir,
+        &["link", &connector, "--clear", "bogus"],
+        &[reason, "values: tail head", "nothing was written"],
+    );
+    assert!(
+        stderr.starts_with(&format!("deccy: {reason}\n")),
+        "exact reason: {stderr:?}"
+    );
+    assert_eq!(
+        evidence_lines(&stderr),
+        vec![
+            "values: tail head".to_string(),
+            "nothing was written".to_string()
+        ],
+        "exact evidence: {stderr:?}"
+    );
+}
+
+#[test]
+fn clear_tail_together_with_tail_is_refused_without_writing() {
+    let dir = TempDir::new().expect("TempDir");
+    let (connector, tail, _head) = two_end_fixture(&dir);
+    let reason = "--clear tail and --tail name the same end";
+    let stderr = refuse_unchanged(
+        &dir,
+        &["link", &connector, "--clear", "tail", "--tail", &tail],
+        &[reason, "write one or the other"],
+    );
+    assert!(
+        stderr.starts_with(&format!("deccy: {reason}\n")),
+        "exact reason naming both spellings: {stderr:?}"
+    );
+    assert!(
+        evidence_lines(&stderr)
+            .iter()
+            .any(|line| line == "write one or the other"),
+        "the remedy is evidence: {stderr:?}"
+    );
+}
+
+#[test]
+fn clearing_both_ends_with_json_returns_the_link_success_envelope() {
+    let dir = TempDir::new().expect("TempDir");
+    let (connector, _tail, _head) = two_end_fixture(&dir);
+
+    let output = run(
+        &dir,
+        &[
+            "--json", "link", &connector, "--clear", "tail", "--clear", "head",
+        ],
+    );
+    let envelope = json_success(&output, "link");
+    assert!(
+        envelope.get("id").is_none() || envelope["id"].as_str() == Some(connector.as_str()),
+        "no surprising id fact: {envelope}"
+    );
+
+    let value = record(&dir, &connector);
+    assert_eq!(value["tail"], json!([]), "the tail is empty on disk");
+    assert_eq!(value["head"], json!([]), "the head is empty on disk");
+    assert_eq!(
+        human_success(&run(&dir, &["validate"])),
+        "valid 0 problems\n",
+        "a connector with no ends is not a validate problem"
+    );
+}
+
+#[test]
+fn clear_together_with_repin_is_refused_for_each_end_without_writing() {
+    let dir = TempDir::new().expect("TempDir");
+    let (connector, _tail, _head) = two_end_fixture(&dir);
+
+    for end in ["tail", "head"] {
+        let reason = format!("--clear {end} and --repin name the same end");
+        let stderr = refuse_unchanged(
+            &dir,
+            &["link", &connector, "--clear", end, "--repin"],
+            &[&reason, "write one or the other", "nothing was written"],
+        );
+        assert!(
+            stderr.starts_with(&format!("deccy: {reason}\n")),
+            "exact reason naming the end and --repin: {stderr:?}"
+        );
+        assert_eq!(
+            evidence_lines(&stderr),
+            vec![
+                "write one or the other".to_string(),
+                "nothing was written".to_string()
+            ],
+            "exact evidence: {stderr:?}"
+        );
+    }
+}

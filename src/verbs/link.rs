@@ -1,14 +1,19 @@
-//! `deccy link <connector> [--tail ID]… [--head ID]… [--repin]`: replace one or both ends of a
-//! connector, or re-assert every pin at its target's current digest.
+//! `deccy link <connector> [--tail ID]… [--head ID]… [--clear END]… [--repin]`: replace one or both
+//! ends of a connector, empty an end with `--clear tail`/`--clear head`, or re-assert every pin at
+//! its target's current digest.
 //!
-//! Everything that can be refused is decided before the first byte is written: the connector id
-//! is resolved against the ids on disk, the node is read and must be a connector, every named end
-//! is resolved and pinned at its target's current §4 digest, a self-pin is refused, and — only
-//! when an end is actually being changed — the resulting ends are checked for a cycle over head
-//! ends, tail ends or a mix of both. An end may be left empty (`--tail` and `--head` name only the
-//! ends being replaced), so a skeleton connector gains its ends one at a time. `--repin` changes
-//! no edges, so a cycle already in the store is not one this command could create and cannot
-//! block it. Only then is the record rebuilt, validated and published.
+//! Everything that can be refused is decided before the first byte is written: clear values are
+//! checked against the two end names and the other flags first, the connector id is resolved
+//! against the ids on disk, the node is read and must be a connector, every named end is resolved
+//! and pinned at its target's current §4 digest, a self-pin is refused, and — only when an end is
+//! actually being replaced with ids — the resulting ends are checked for a cycle over head ends,
+//! tail ends or a mix of both. An end may be left empty (`--tail` and `--head` name only the ends
+//! being replaced; `--clear` writes one as empty), so a skeleton connector gains its ends one at a
+//! time and a connector may end up with no ends at all. Clearing introduces no edge, so it cannot
+//! close a cycle or create a self-pin. `--repin` changes no edges either, so a cycle already in the
+//! store is not one this command could create and cannot block it; naming both `--repin` and
+//! `--clear` is refused because they would write the same end differently. Only then is the record
+//! rebuilt, validated and published.
 //!
 //! Pins always carry a concrete digest. `--repin` recomputes each existing pin from the target's
 //! canonical record plus that target's rationale bytes — the same value `graph` reports and
@@ -37,8 +42,8 @@ use crate::refusal::Refusal;
 use crate::store;
 use crate::Reply;
 
-/// `link` takes repeatable end ids and the three universal switches.
-const VALUED: &[&str] = &["tail", "head"];
+/// `link` takes repeatable end ids, repeatable ends to clear and the three universal switches.
+const VALUED: &[&str] = &["tail", "head", "clear"];
 const SWITCHES: &[&str] = &["repin", "help", "json"];
 
 /// Short spellings for this verb's flags; help reads the same table.
@@ -60,8 +65,9 @@ struct Prepared {
 pub fn run(args: &[String]) -> Result<Reply, Refusal> {
     let flags = Flags::parse_with_aliases(args, VALUED, SWITCHES, SHORT)?;
     if flags.has("help") {
-        return Ok(Reply::help("link")
-            .line("usage: deccy link <connector> [--tail ID]... [--head ID]... [--repin]"));
+        return Ok(Reply::help("link").line(
+            "usage: deccy link <connector> [--tail ID]... [--head ID]... [--clear END]... [--repin]",
+        ));
     }
 
     let mut positionals = flags.positionals().iter();
@@ -81,7 +87,16 @@ pub fn run(args: &[String]) -> Result<Reply, Refusal> {
 
     let tails = flags.values("tail");
     let heads = flags.values("head");
-    let prepared = prepare(Path::new("."), prefix, &tails, &heads, flags.has("repin"))?;
+    let clears = flags.values("clear");
+    let cleared = check_clears(&clears, &tails, &heads, flags.has("repin"))?;
+    let prepared = prepare(
+        Path::new("."),
+        prefix,
+        &tails,
+        &heads,
+        flags.has("repin"),
+        &cleared,
+    )?;
     publish_record(Path::new("."), &prepared.id, prepared.bytes.as_bytes())?;
 
     Ok(Reply::new("link")
@@ -89,14 +104,53 @@ pub fn run(args: &[String]) -> Result<Reply, Refusal> {
         .fact("id", Value::String(prepared.id)))
 }
 
-/// Resolve, validate and decide the record. This function performs no writes at all, so every
-/// refusal here leaves the store byte-identical.
+/// Validate clear values and conflicting flags, returning the distinct ends to empty.
+/// A repeated `--clear tail` is one clear, not two writes.
+fn check_clears<'a>(
+    clears: &[&'a str],
+    tails: &[&str],
+    heads: &[&str],
+    repin: bool,
+) -> Result<BTreeSet<&'a str>, Refusal> {
+    let mut cleared = BTreeSet::new();
+    for &value in clears {
+        if value != "tail" && value != "head" {
+            return Err(Refusal::new(format!("--clear {value} is not an end"))
+                .with_evidence("values: tail head")
+                .with_evidence("nothing was written"));
+        }
+        cleared.insert(value);
+    }
+    for &end in clears {
+        let named = if end == "tail" { tails } else { heads };
+        if !named.is_empty() {
+            return Err(
+                Refusal::new(format!("--clear {end} and --{end} name the same end"))
+                    .with_evidence("write one or the other")
+                    .with_evidence("nothing was written"),
+            );
+        }
+        // `--repin` names every end, so any clear is a same-end conflict with it.
+        if repin {
+            return Err(
+                Refusal::new(format!("--clear {end} and --repin name the same end"))
+                    .with_evidence("write one or the other")
+                    .with_evidence("nothing was written"),
+            );
+        }
+    }
+    Ok(cleared)
+}
+
+/// Resolve, validate and decide the record with the given ends marked for clearing. This function
+/// performs no writes at all, so every refusal here leaves the store byte-identical.
 fn prepare(
     root: &Path,
     prefix: &str,
     tails: &[&str],
     heads: &[&str],
     repin: bool,
+    cleared: &BTreeSet<&str>,
 ) -> Result<Prepared, Refusal> {
     for (flag, values) in [("--tail", tails), ("--head", heads)] {
         if values.iter().any(|value| value.is_empty()) {
@@ -105,7 +159,7 @@ fn prepare(
                 .with_evidence("a connector end may not be left empty"));
         }
     }
-    if tails.is_empty() && heads.is_empty() && !repin {
+    if tails.is_empty() && heads.is_empty() && cleared.is_empty() && !repin {
         return Err(Refusal::new("link needs an end to change or --repin")
             .with_evidence("write --tail ID, --head ID or --repin")
             .with_evidence("link never republishes a record for no reason"));
@@ -119,7 +173,9 @@ fn prepare(
     let mut record = load_connector(root, id)?;
     let graph = Graph::load(root)?;
 
-    let new_heads = if heads.is_empty() {
+    let new_heads = if cleared.contains("head") {
+        Vec::new()
+    } else if heads.is_empty() {
         if repin {
             repin_ends(&record.head, &graph, "head")?
         } else {
@@ -128,7 +184,9 @@ fn prepare(
     } else {
         resolve_ends(heads, &items, &graph, "head")?
     };
-    let new_tails = if tails.is_empty() {
+    let new_tails = if cleared.contains("tail") {
+        Vec::new()
+    } else if tails.is_empty() {
         if repin {
             repin_ends(&record.tail, &graph, "tail")?
         } else {
@@ -147,12 +205,13 @@ fn prepare(
                 .with_evidence("choose a different end node"));
         }
     }
-    // An end may be left empty: a skeleton connector has none, and `link` fills one end at a
-    // time. An empty end is not refused — `graph` reports a connector with both ends empty as an
-    // orphan, which is a status category rather than a malformed record. Only a command that
-    // replaces an end can create a cycle. `--repin` rewrites digests in the existing pins and
-    // never rewrites an edge, so a cycle that is already in the store must not refuse it. The
-    // self-pin check above still applies to both paths.
+    // An end may be left empty: a skeleton connector has none, `link` fills one end at a time,
+    // and `--clear` empties one again. An empty end is not refused — `graph` reports a connector
+    // with both ends empty as an orphan, which is a status category rather than a malformed record.
+    // Only a command that replaces an end with ids can create a cycle. `--clear` writes no ids and
+    // `--repin` rewrites digests in the existing pins and never rewrites an edge, so a cycle already
+    // in the store must not refuse either. The self-pin check above still applies to the ends that
+    // survive.
     if !tails.is_empty() || !heads.is_empty() {
         if let Some(cycle) = find_cycle(id, &graph, &new_heads, &new_tails) {
             return Err(Refusal::new(format!(
@@ -517,7 +576,7 @@ mod tests {
         .expect("front");
         let before = snapshot(root);
 
-        let error = refusal(prepare(root, BACK, &[FRONT], &[], false));
+        let error = refusal(prepare(root, BACK, &[FRONT], &[], false, &BTreeSet::new()));
         assert!(format!("{error}").contains("cycle"), "{error}");
         assert_eq!(snapshot(root), before, "a cycle refusal writes nothing");
     }
@@ -548,9 +607,9 @@ mod tests {
         .expect("front");
         let before = snapshot(root);
 
-        let error = refusal(prepare(root, BACK, &[FRONT], &[], false));
+        let error = refusal(prepare(root, BACK, &[FRONT], &[], false, &BTreeSet::new()));
         assert!(format!("{error}").contains("cycle"), "{error}");
-        let error = refusal(prepare(root, BACK, &[BACK], &[], false));
+        let error = refusal(prepare(root, BACK, &[BACK], &[], false, &BTreeSet::new()));
         assert!(
             format!("{error}").to_lowercase().contains("self"),
             "{error}"
@@ -575,15 +634,15 @@ mod tests {
         .expect("connector");
         let before = snapshot(root);
 
-        let error = refusal(prepare(root, LEAF, &[BACK], &[], false));
+        let error = refusal(prepare(root, LEAF, &[BACK], &[], false, &BTreeSet::new()));
         let text = format!("{error}").to_lowercase();
         assert!(
             text.contains("decision") && text.contains("connector"),
             "{text}"
         );
-        let error = refusal(prepare(root, BACK, &[""], &[], false));
+        let error = refusal(prepare(root, BACK, &[""], &[], false, &BTreeSet::new()));
         assert!(format!("{error}").contains("--tail"), "{error}");
-        let error = refusal(prepare(root, BACK, &[], &[""], false));
+        let error = refusal(prepare(root, BACK, &[], &[""], false, &BTreeSet::new()));
         assert!(format!("{error}").contains("--head"), "{error}");
         assert_eq!(snapshot(root), before);
     }
@@ -603,7 +662,8 @@ mod tests {
         store::write_node(root, &original).expect("connector");
         let before = snapshot(root);
 
-        let prepared = prepare(root, BACK, &[OTHER], &[], false).expect("prepare");
+        let prepared =
+            prepare(root, BACK, &[OTHER], &[], false, &BTreeSet::new()).expect("prepare");
         publish_record(root, &prepared.id, prepared.bytes.as_bytes()).expect("publish");
 
         let after = snapshot(root);
@@ -643,7 +703,7 @@ mod tests {
         let other_now = graph.nodes[OTHER].digest.clone();
         assert_ne!(other_now, DIGEST);
 
-        let prepared = prepare(root, BACK, &[], &[], true).expect("prepare");
+        let prepared = prepare(root, BACK, &[], &[], true, &BTreeSet::new()).expect("prepare");
         publish_record(root, &prepared.id, prepared.bytes.as_bytes()).expect("publish");
         let record = store::read_node(root, BACK).expect("read").record;
         assert_eq!(
