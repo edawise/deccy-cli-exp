@@ -18,7 +18,7 @@ use tempfile::TempDir;
 
 /// §5's verb table, in the plan's order. The table is pinned by content, not by order: the frozen
 /// boundary fixes the names, not the order in which a verb list prints them.
-const VERBS: [&str; 12] = [
+const VERBS: [&str; 13] = [
     "init",
     "new",
     "show",
@@ -31,6 +31,7 @@ const VERBS: [&str; 12] = [
     "status",
     "validate",
     "explain",
+    "hash",
 ];
 
 fn deccy(dir: &TempDir, args: &[&str]) -> Command {
@@ -123,7 +124,7 @@ fn an_unknown_verb_is_refused_by_name() {
 }
 
 #[test]
-fn help_and_dash_dash_help_print_the_same_twelve_verb_table() {
+fn help_and_dash_dash_help_print_the_same_thirteen_verb_table() {
     let dir = TempDir::new().expect("TempDir");
 
     for args in [["--help"].as_slice(), ["help"].as_slice()] {
@@ -351,7 +352,7 @@ fn twice_global_json_inserts_only_one_switch() {
 }
 
 #[test]
-fn help_lists_the_twelve_verbs_in_section_five_order() {
+fn help_lists_the_thirteen_verbs_in_section_five_order() {
     let dir = TempDir::new().expect("TempDir");
     let output = run(&dir, &["--help"]);
 

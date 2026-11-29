@@ -95,8 +95,11 @@ A pin is `"current"` only if a human wrote that literal string; `deccy` always w
 digest, and `validate` reports unpinned ends while `status` counts them. Stale is a work item, not a
 structural error. Drift is normal, not an error: code moved, so its owner's recorded hash no longer
 matches. `status` reports drift with both hashes, `claim --refresh` clears it, and `validate` ignores
-it. Collisions, dangling ends, cycles, broken records and missing files are graph functions, and
-they are what `validate` reports with exit 1. One broken record does not hide the other findings.
+it. `deccy hash <path>` prints that same blob digest for any file, so a script can precompute or
+verify a claim value with the tool that owns the spelling instead of re-implementing the prefix. It
+needs no store and reads stdin when no path is given. Collisions, dangling ends, cycles, broken
+records and missing files are graph functions, and they are what `validate` reports with exit 1. One
+broken record does not hide the other findings.
 
 ## The merge check
 
@@ -122,7 +125,7 @@ guessing from mtimes.
 
 ## Verbs
 
-These are the twelve verbs of §5. No verb writes to a VCS, and no verb needs one to run.
+These are the thirteen verbs of §5. No verb writes to a VCS, and no verb needs one to run.
 
 | verb | does | refuses when |
 | --- | --- | --- |
@@ -138,6 +141,7 @@ These are the twelve verbs of §5. No verb writes to a VCS, and no verb needs on
 | `status [--json]` | counts, stale ends as `expects … has …`, drift as `expected … has …`, collisions, orphans, nodes with no rationale, and any difference from the current revision | — (exit 0; it is a report) |
 | `validate [--merge \| --since REV] [--json]` | every structural problem, all of them, then a summary; `--merge` adds §4, `--since REV` runs it against one revision | — (exit 1 if `problems > 0`; refusal at 1 for `--merge` with no VCS) |
 | `explain <path> [--json]` | the node owning a file, plus, with a VCS, the change that last touched it | no owner, or more than one |
+| `hash [<path>]... [--json]` | the claim digest `BLAKE3("deccy-blob\n" ‖ bytes)` of each file, or of stdin when no path is given; `hex  path` per source, bare hex for stdin alone | a path that does not exist or is a directory; `-` asked for twice |
 
 ### Aliases and short flags
 

@@ -21,7 +21,7 @@
 //! that blocked it, never a failure envelope at exit 0. A reply also carries its own verdict:
 //! `validate` prints its whole report and exits 1 when it finds problems, with no `error` field,
 //! because a report is not a refusal. There are no `route`/`version` modules here: the CLI layer
-//! owns its own dispatch, help and version text for these twelve verbs.
+//! owns its own dispatch, help and version text for these verbs.
 
 pub mod canonical;
 pub mod flags;
@@ -99,6 +99,10 @@ pub const VERBS: &[Verb] = &[
         name: "explain",
         run: verbs::explain::run,
     },
+    Verb {
+        name: "hash",
+        run: verbs::hash::run,
+    },
 ];
 
 /// One-line descriptions for the verb table and `help <verb>`. Kept here, not in `Verb`, so the
@@ -125,9 +129,10 @@ const SUMMARIES: &[(&str, &str)] = &[
         "report every structural problem, then fail if any were found",
     ),
     ("explain", "find the node that owns a path"),
+    ("hash", "print the claim digest of files or stdin"),
 ];
 
-/// Dispatch-only aliases. The verb table above stays exactly §5's twelve names; an alias resolves
+/// Dispatch-only aliases. The verb table above stays exactly §5's names; an alias resolves
 /// to a canonical name before lookup, so help, JSON envelopes, refusals and replies all print the
 /// canonical verb. Only the first argv word is eligible — `deccy show ls` still means node `ls`.
 /// `l` and `s` are deliberately absent: each would have to pick between two verbs.
@@ -494,6 +499,7 @@ fn short_flags(name: &str) -> &'static [Alias] {
         "status" => verbs::status::SHORT,
         "validate" => verbs::validate::SHORT,
         "explain" => verbs::explain::SHORT,
+        "hash" => verbs::hash::SHORT,
         _ => COMMON,
     }
 }
@@ -765,6 +771,7 @@ mod tests {
                 "status",
                 "validate",
                 "explain",
+                "hash",
             ],
         );
     }

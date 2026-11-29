@@ -174,6 +174,7 @@ Graph first. No verb writes to a VCS, and no verb needs one to run.
 | `status [--json]` | counts, stale connectors with `expects … has …`, drift with `expected … has …`, collisions, orphans, nodes with no rationale, and — if a VCS is present — what differs from the current revision | — (exit 0; it is a report) |
 | `validate [--merge\|--since REV] [--json]` | every structural problem, all of them, then a summary; `--merge` adds the merge check of §4, `--since REV` runs it against one revision | — (exit 1 if `problems > 0`; a refusal, exit 1, if `--merge` is asked with no VCS) |
 | `explain <path>` | the node that owns a file, plus (with a VCS) the change that last touched it | no owner, or more than one |
+| `hash [<path>]… [--json]` | the claim digest `BLAKE3("deccy-blob\n" ‖ bytes)` of each file, or of stdin when no path is given; no store needed | a path that does not exist or is a directory; `-` asked for twice |
 
 Notes worth pinning now:
 
@@ -189,6 +190,10 @@ Notes worth pinning now:
   --refresh`. A connector whose check is not written yet needs none of that: it is a connector with
   `claims: {}` — the vision's "declared dependency, check pending".
 - **`claim --refresh` is the same act for artifacts.** It re-snapshots every claim hash of one node.
+- **`hash` puts `blob_digest` on the command line.** It is pure bytes: no `.deccy/`, no VCS, no cwd
+  dependency. `hex  path` per source, bare hex for stdin alone, and `--json` carries one
+  `{path, hash}` object per source, so the value a script computes is byte-identical to the one
+  `claim` stores and `status` compares.
 - **An orphan is a node with no connection of its own**, and each kind has exactly one way to be
   connected: a decision is connected when some connector end names it, and a connector is
   connected when it has ends. So a decision no connector names is an orphan *even if it owns
@@ -249,7 +254,7 @@ The oracle is asked exactly four questions:
 | `graph.rs` | load every node, digest, claim owners, stale, unpinned, dangling, drift, cycles, problems |
 | `vcs.rs` | detect `jj`/`git`; the four questions of §6; the merge table of §4; nothing else |
 | `lib.rs` / `main.rs` | verb table, `--json` envelope, exit codes, help |
-| `verbs/*.rs` | the twelve verbs |
+| `verbs/*.rs` | the verbs |
 
 Order, each step ending in a green gate:
 
@@ -268,7 +273,7 @@ Order, each step ending in a green gate:
    once against a real `jj` fixture and a real `git` fixture.
 6. `lib`/`main` — dispatch, envelope, exit codes, broken pipe.
 7. Verbs: `init`, `new`, `describe`, `rationale`, `claim`, `link`, `show`, `list`, then `status`,
-   `validate`, `explain`.
+   `validate`, `explain`, `hash`.
 8. `README.md` — the model in one page, the two-file node, the read-only oracle, §10, and the one
    `.gitattributes` line worth having.
 9. `tests/cli.rs` — end to end.
